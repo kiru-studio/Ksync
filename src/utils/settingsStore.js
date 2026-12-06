@@ -9,7 +9,7 @@ const path = require('path');
 const SETTINGS_FILE = 'ksync-settings.json';
 
 const DEFAULT_SETTINGS = {
-  version: '2.5.4',
+  version: '2.6.0',
   audio: {
     lastSystemVolume: null,
     lastSystemMuted: false,
@@ -165,8 +165,22 @@ const DEFAULT_SETTINGS = {
     discordPartySync: true,
     discordClientId: '1565344513881411667',
     discordPublicKey: '830403cc06e95f9d1cd3ef64cb4e1eac37327e5a819b6aeca518cc020e8528f7',
-    spotifyClientId: '',
-    spotifyRedirectUri: 'http://127.0.0.1:8888/callback',
+  },
+  platforms: {
+    switchMode: 'auto', // 'auto' | 'pinned'
+    pinnedPlatform: 'auto',
+    enabled: {
+      spotify: true,
+      ytmusic: true,
+      applemusic: true,
+      tidal: true,
+      deezer: true,
+      soundcloud: true,
+      amazonmusic: true,
+      youtube: false,
+      browser: false,
+      local: true,
+    },
   },
 };
 

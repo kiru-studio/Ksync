@@ -76,7 +76,10 @@ export interface QueueTrack {
   title?: string
   artist?: string
   durationMs?: number
+  duration_ms?: number
   uri?: string
+  sourceUrl?: string
+  isCurrent?: boolean
 }
 
 interface AudioPlayerProps extends Omit<React.ComponentProps<'section'>, 'onChange'> {
@@ -90,6 +93,11 @@ interface AudioPlayerProps extends Omit<React.ComponentProps<'section'>, 'onChan
   islandShape?: 'square' | 'rectangle'
   shuffleState?: boolean
   repeatState?: 'off' | 'context' | 'track' | boolean
+  canShuffle?: boolean
+  canRepeat?: boolean
+  canSeek?: boolean
+  appName?: string
+  supportsShuffleRepeat?: boolean
   lyrics?: LyricItem[]
   currentLyricIndex?: number
   queue?: QueueTrack[]
@@ -127,6 +135,11 @@ function AudioPlayer({
   islandShape = 'square',
   shuffleState = false,
   repeatState = 'off',
+  canShuffle,
+  canRepeat,
+  canSeek = true,
+  appName = 'Media Player',
+  supportsShuffleRepeat = false,
   lyrics = [],
   currentLyricIndex = -1,
   queue = [],
@@ -457,6 +470,9 @@ function AudioPlayer({
     })
   }
 
+  const shuffleSupported = typeof canShuffle === 'boolean' ? canShuffle : !!supportsShuffleRepeat
+  const repeatSupported = typeof canRepeat === 'boolean' ? canRepeat : !!supportsShuffleRepeat
+  const appLabel = appName || 'Media Player'
   const isRepeatActive = repeatState === 'track' || repeatState === 'context' || repeatState === true
 
   // Current active, previous, and next lyric lines synchronized in real-time
@@ -500,7 +516,7 @@ function AudioPlayer({
   const [isSeekDragging, setIsSeekDragging] = useState(false)
 
   const handleSeekPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!duration || !onChange) return
+    if (!canSeek || !duration || !onChange) return
     e.stopPropagation()
     e.preventDefault()
     setIsSeekDragging(true)
@@ -569,7 +585,7 @@ function AudioPlayer({
           onClick={toggleCircleArt}
           role="button"
           tabIndex={0}
-          title={isCircleArt ? "Click to switch to standard album art" : "Click to switch to rotating circular vinyl art"}
+          aria-label={isCircleArt ? "Switch to standard album art" : "Switch to rotating circular vinyl art"}
           style={{
             width: '64px',
             height: '64px',
@@ -638,7 +654,6 @@ function AudioPlayer({
           )}
           onMouseEnter={handleQueueEnter}
           onMouseLeave={handleQueueLeave}
-          title="Hover to view upcoming queue"
         >
           <div className="w-full overflow-hidden">
             <MarqueeText
@@ -648,7 +663,7 @@ function AudioPlayer({
             />
           </div>
           <p className="m-0 p-0 mt-0.5 truncate text-[11px] text-white/60 font-medium">
-            {subtitle || 'Spotify / SMTC'}
+            {subtitle || `${appLabel} / SMTC`}
           </p>
         </div>
 
@@ -665,7 +680,6 @@ function AudioPlayer({
                 {/* Previous Line */}
                 <p
                   onClick={() => handleLyricClick(prevLine)}
-                  title={prevLine ? `Jump to: ${prevLine.text || prevLine.words}` : undefined}
                   className={cn(
                     "m-0 p-0 text-[10.5px] w-full text-center truncate leading-tight block transition-colors duration-200",
                     prevLine
@@ -680,7 +694,6 @@ function AudioPlayer({
                 {/* Current Active Line (Crisp White with Radiant Accent Glow) */}
                 <p
                   onClick={() => handleLyricClick(currentLine)}
-                  title="Click to replay phrase"
                   className="m-0 p-0 text-[13.5px] w-full text-center font-bold text-white drop-shadow-[0_0_8px_var(--accent,#38bdf8)] leading-snug line-clamp-2 transition-all duration-200 hover:scale-[1.01] cursor-pointer block"
                   style={{ minHeight: '18px' }}
                 >
@@ -690,7 +703,6 @@ function AudioPlayer({
                 {/* Next Line */}
                 <p
                   onClick={() => handleLyricClick(nextLine)}
-                  title={nextLine ? `Jump to: ${nextLine.text || nextLine.words}` : undefined}
                   className={cn(
                     "m-0 p-0 text-[10.5px] w-full text-center truncate leading-tight block transition-colors duration-200",
                     nextLine
@@ -713,7 +725,6 @@ function AudioPlayer({
         {/* Far Right: Animated 3-Bar Audio Pulse Equalizer */}
         <div
           className="flex items-end justify-center gap-[3px] h-5 shrink-0 px-1 select-none pointer-events-none"
-          title={isPlaying ? "Playing audio" : "Paused"}
           aria-hidden="true"
         >
           <span
@@ -817,7 +828,7 @@ function AudioPlayer({
           type="button"
           className="shrink-0 text-[11px] font-mono tabular-nums text-white/50 hover:text-white transition-colors cursor-pointer border-none bg-transparent p-0 w-9 text-right select-none"
           onClick={() => setShowRemaining((prev) => !prev)}
-          title={showRemaining ? "Switch to total duration" : "Switch to remaining time"}
+          aria-label={showRemaining ? "Switch to total duration" : "Switch to remaining time"}
         >
           {showRemaining ? `−${formatTime(Math.max(0, duration - currentTime))}` : formatTime(duration)}
         </button>
@@ -837,27 +848,26 @@ function AudioPlayer({
             )}
             size="icon-sm"
             variant="ghost"
-            title="Upcoming Queue (Hover to view)"
           >
             <ListMusic className="size-4" />
           </Button>
 
           {onShuffle && (
             <Button
-              aria-label="Shuffle playback"
-              onClick={onShuffle}
+              aria-label={!shuffleSupported ? `Shuffle not supported by ${appLabel}` : 'Shuffle playback'}
+              disabled={!shuffleSupported}
+              onClick={() => shuffleSupported && onShuffle()}
               className={cn(
                 'size-8 transition-colors relative',
-                shuffleState
+                shuffleSupported && shuffleState
                   ? 'text-[var(--accent,#1db954)] hover:text-[var(--accent,#1db954)] hover:!bg-white/10'
                   : 'text-white/40 hover:text-white hover:!bg-white/10'
               )}
               size="icon-sm"
               variant="ghost"
-              title={shuffleState ? 'Shuffle on' : 'Shuffle off'}
             >
               <Shuffle className="size-4" />
-              {shuffleState && (
+              {shuffleSupported && shuffleState && (
                 <span className="absolute bottom-1 left-1/2 -translate-x-1/2 size-1 rounded-full bg-[var(--accent,#1db954)]" />
               )}
             </Button>
@@ -911,33 +921,33 @@ function AudioPlayer({
         <div className="flex items-center gap-1">
           {onRepeat && (
             <Button
-              aria-label="Repeat playback"
-              onClick={onRepeat}
+              aria-label={!repeatSupported ? `Repeat not supported by ${appLabel}` : 'Repeat playback'}
+              disabled={!repeatSupported}
+              onClick={() => repeatSupported && onRepeat()}
               className={cn(
                 'size-8 transition-colors relative',
-                isRepeatActive
+                repeatSupported && isRepeatActive
                   ? 'text-[var(--accent,#1db954)] hover:text-[var(--accent,#1db954)] hover:!bg-white/10'
                   : 'text-white/40 hover:text-white hover:!bg-white/10'
               )}
               size="icon-sm"
               variant="ghost"
-              title={repeatState === 'track' ? 'Repeat track' : isRepeatActive ? 'Repeat context' : 'Repeat off'}
             >
-              {repeatState === 'track' ? <Repeat1 className="size-4" /> : <Repeat className="size-4" />}
-              {isRepeatActive && (
+              {repeatSupported && repeatState === 'track' ? <Repeat1 className="size-4" /> : <Repeat className="size-4" />}
+              {repeatSupported && isRepeatActive && (
                 <span className="absolute bottom-1 left-1/2 -translate-x-1/2 size-1 rounded-full bg-[var(--accent,#1db954)]" />
               )}
             </Button>
           )}
 
-          {/* 1. Spotify In-App Volume Control */}
+          {/* 1. Per-App WASAPI Volume Control */}
           <div
             className="relative flex items-center"
             onMouseEnter={handleSpotifyEnter}
             onMouseLeave={handleSpotifyLeave}
           >
             <Button
-              aria-label={localSpotifyVolume === 0 ? 'Unmute Spotify' : 'Mute Spotify'}
+              aria-label={localSpotifyVolume === 0 ? `Unmute ${appLabel}` : `Mute ${appLabel}`}
               onClick={toggleSpotifyMute}
               onWheel={(e) => {
                 triggerSpotifyInteraction()
@@ -953,12 +963,11 @@ function AudioPlayer({
               )}
               size="icon-sm"
               variant="ghost"
-              title={localSpotifyVolume === 0 ? "Unmute Spotify" : `Spotify Volume: ${localSpotifyVolume}% (Scroll to adjust, click to mute)`}
             >
               {localSpotifyVolume === 0 ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
             </Button>
 
-            {/* Floating Glass Spotify Volume Flyout */}
+            {/* Floating Glass App Volume Flyout */}
             <div
               className={cn(
                 "absolute bottom-full mb-2.5 right-0 z-50 rounded-xl bg-[rgba(14,16,24,0.96)] backdrop-blur-2xl border border-white/15 px-3 py-2 shadow-[0_12px_36px_rgba(0,0,0,0.85)] flex flex-col gap-1.5 transition-all duration-150 select-none w-36 pointer-events-auto",
@@ -970,12 +979,12 @@ function AudioPlayer({
               }}
             >
               <div className="flex items-center justify-between text-[11px] font-medium leading-none">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     onClick={toggleSpotifyMute}
-                    className="text-white/60 hover:text-[var(--accent,#1db954)] transition-colors cursor-pointer border-none bg-transparent p-0 flex items-center"
-                    title={localSpotifyVolume === 0 ? "Unmute Spotify" : "Mute Spotify"}
+                    className="text-white/60 hover:text-[var(--accent,#1db954)] transition-colors cursor-pointer border-none bg-transparent p-0 flex items-center shrink-0"
+                    aria-label={localSpotifyVolume === 0 ? `Unmute ${appLabel}` : `Mute ${appLabel}`}
                   >
                     {localSpotifyVolume === 0 ? (
                       <VolumeX className="size-3.5 text-white/40" />
@@ -983,9 +992,9 @@ function AudioPlayer({
                       <Volume2 className="size-3.5 text-[var(--accent,#1db954)]" />
                     )}
                   </button>
-                  <span className="text-[var(--accent,#1db954)] font-semibold text-[10.5px]">Spotify</span>
+                  <span className="text-[var(--accent,#1db954)] font-semibold text-[10.5px] truncate">{appLabel}</span>
                 </div>
-                <span className="font-mono text-[10.5px] text-white/80 tabular-nums">{localSpotifyVolume}%</span>
+                <span className="font-mono text-[10.5px] text-white/80 tabular-nums shrink-0">{localSpotifyVolume}%</span>
               </div>
 
               <div
@@ -1007,12 +1016,11 @@ function AudioPlayer({
 
           {onOutput && (
             <Button
-              aria-label="Audio output"
+              aria-label="Ksync Settings"
               onClick={onOutput}
               className="size-8 text-white/50 hover:text-white hover:!bg-white/10"
               size="icon-sm"
               variant="ghost"
-              title="Ksync Settings"
             >
               <AirbudsIcon className="size-5" />
             </Button>
@@ -1048,30 +1056,34 @@ function AudioPlayer({
         {/* Scrollable list of upcoming tracks */}
         <div className="flex-1 overflow-y-auto space-y-1 pr-1 custom-scroll">
           {queue.length > 0 ? (
-            queue.map((qTrack, i) => (
-              <div
-                key={qTrack.id || i}
-                onClick={() => onPlayTrack && onPlayTrack(qTrack.uri || `spotify:track:${qTrack.id}`, i + 1, qTrack)}
-                className="flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-white/10 cursor-pointer text-xs transition-colors group/item"
-              >
-                <span className="text-white/40 text-[10px] w-4 font-mono text-center group-hover/item:text-[var(--accent,#1db954)]">
-                  {i + 1}
-                </span>
-                <div className="truncate flex-1">
-                  <span className="text-white truncate block font-medium group-hover/item:text-[var(--accent,#1db954)] transition-colors">
-                    {qTrack.title || qTrack.name}
+            queue.map((qTrack, i) => {
+              const durMs = qTrack.durationMs || qTrack.duration_ms || 0
+              const isCur = !!qTrack.isCurrent || ((qTrack.title || qTrack.name) && (qTrack.title || qTrack.name) === title)
+              return (
+                <div
+                  key={qTrack.id || i}
+                  onClick={() => onPlayTrack && onPlayTrack(qTrack.uri || qTrack.sourceUrl || '', isCur ? 0 : i + 1, qTrack)}
+                  className="flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-white/10 cursor-pointer text-xs transition-colors group/item"
+                >
+                  <span className="text-white/40 text-[10px] w-4 font-mono text-center group-hover/item:text-[var(--accent,#1db954)]">
+                    {i + 1}
                   </span>
-                  <span className="text-white/50 text-[10.5px] truncate block">
-                    {qTrack.artist || 'Spotify'}
-                  </span>
+                  <div className="truncate flex-1">
+                    <span className="text-white truncate block font-medium group-hover/item:text-[var(--accent,#1db954)] transition-colors">
+                      {qTrack.title || qTrack.name}
+                    </span>
+                    <span className="text-white/50 text-[10.5px] truncate block">
+                      {qTrack.artist || appLabel}
+                    </span>
+                  </div>
+                  {durMs > 0 && (
+                    <span className="text-white/40 text-[10.5px] font-mono shrink-0">
+                      {Math.floor(durMs / 60000)}:{Math.floor((durMs % 60000) / 1000).toString().padStart(2, '0')}
+                    </span>
+                  )}
                 </div>
-                {qTrack.durationMs && (
-                  <span className="text-white/40 text-[10.5px] font-mono shrink-0">
-                    {Math.floor(qTrack.durationMs / 60000)}:{Math.floor((qTrack.durationMs % 60000) / 1000).toString().padStart(2, '0')}
-                  </span>
-                )}
-              </div>
-            ))
+              )
+            })
           ) : (
             <div className="flex flex-col items-center justify-center h-full text-white/40 text-xs py-4">
               <ListMusic className="size-5 mb-1 opacity-50" />

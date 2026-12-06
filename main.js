@@ -38,10 +38,9 @@ app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 app.commandLine.appendSwitch('disable-software-rasterizer');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 
-const tokenStore = require(path.join(__dirname, 'src', 'utils', 'tokenStore.js'));
 const settingsStore = require(path.join(__dirname, 'src', 'utils', 'settingsStore.js'));
-const SpotifyAuth = require(path.join(__dirname, 'src', 'services', 'SpotifyAuth.js'));
-const SpotifyAPI = require(path.join(__dirname, 'src', 'services', 'SpotifyAPI.js'));
+const favoritesStore = require(path.join(__dirname, 'src', 'utils', 'favoritesStore.js'));
+const CatalogService = require(path.join(__dirname, 'src', 'services', 'CatalogService.js'));
 const config = require(path.join(__dirname, 'config.js'));
 const updateService = require(path.join(__dirname, 'src', 'services', 'UpdateService.js'));
 const DiscordRPCService = require(path.join(__dirname, 'src', 'services', 'DiscordRPCService.js'));
@@ -56,96 +55,6 @@ const discordRPC = new DiscordRPCService({
   partySync: initialSettings.behavior?.discordPartySync !== false,
   clientId: initialSettings.behavior?.discordClientId || '1565344513881411667',
 });
-
-function getSpotifyConfig() {
-  const settings = settingsStore.loadSettings();
-  const customClientId = settings.behavior?.spotifyClientId?.trim();
-  return {
-    clientId: customClientId || config.spotify?.clientId || config.SPOTIFY_CLIENT_ID || '9aaae8f6921b4ad3a5b068067d87c0ac',
-    clientSecret: config.spotify?.clientSecret || config.SPOTIFY_CLIENT_SECRET || '',
-    redirectUri: config.spotify?.redirectUri || config.REDIRECT_URI || 'http://127.0.0.1:8888/callback',
-  };
-}
-
-const spotifyConfig = new Proxy({}, {
-  get(target, prop) {
-    const cfg = getSpotifyConfig();
-    return cfg[prop];
-  },
-  set() {
-    return true;
-  },
-});
-
-function normalizePlayerState(body) {
-  if (!body) return null;
-  const item = body.item;
-  // Spotify can return 200 with device but item null (e.g. ad, or no content)
-  if (!item) return null;
-  const isEpisode = item.type === 'episode' || item.show != null;
-  const title = item.name || null;
-  const artist = isEpisode
-    ? (item.show?.name || 'Podcast')
-    : (item.artists || []).map((a) => a.name).join(', ');
-  const album = isEpisode ? item.show?.name : item.album?.name;
-  const albumArt = isEpisode
-    ? (item.images?.[0]?.url || item.show?.images?.[0]?.url)
-    : item.album?.images?.[0]?.url;
-  return {
-    id: item.id,
-    title,
-    artist: artist || 'Unknown Artist',
-    album,
-    albumArt,
-    duration: (item.duration_ms || 0) / 1000,
-    durationMs: item.duration_ms || 0,
-    progress: (body.progress_ms || 0) / 1000,
-    progressMs: body.progress_ms || 0,
-    isPlaying: !!body.is_playing,
-    volume: (cachedSpotifyVolume !== null && (Date.now() - lastSetSpotifyVolumeTime < 2500))
-      ? cachedSpotifyVolume
-      : (body.device?.volume_percent ?? 50),
-    contextUri: body.context?.uri,
-    serverTimestamp: Date.now(),
-    shuffleState: !!body.shuffle_state,
-    repeatState: body.repeat_state || 'off',
-    device: body.device,
-  };
-}
-
-function normalizeQueue(body, contextTitle = null, contextUri = null) {
-  if (!body) return { items: [], source: 'Queue', contextUri: null };
-  const isUpNext = Array.isArray(body.queue) && body.queue.length > 0;
-  const rawList = isUpNext ? body.queue : (body.items ? body.items.map(i => i.track || i) : []);
-  const seen = new Set();
-  const unique = [];
-  for (const track of rawList) {
-    if (!track) continue;
-    if (unique.length >= 30) break;
-    const id = track.id || track.uri;
-    if (id && !seen.has(id)) {
-      seen.add(id);
-      unique.push(track);
-    }
-  }
-  const items = unique.map((track) => ({
-    id: track.id,
-    uri: track.uri,
-    title: track.name || track.title || 'Unknown Title',
-    artist: (track.artists || []).map((a) => a.name).join(', ') || track.artist || 'Unknown Artist',
-    albumArt: track.album?.images?.[0]?.url || track.albumArt || null,
-    duration_ms: track.duration_ms || track.duration,
-  }));
-  let source = 'Queue';
-  if (isUpNext) {
-    source = contextTitle || 'Up Next';
-  } else if (body.items) {
-    source = 'Recently Played';
-  } else if (contextTitle) {
-    source = contextTitle;
-  }
-  return { items, source, contextUri };
-}
 
 function getDynamicDockHeight(display) {
   const d = display || screen.getPrimaryDisplay();
@@ -290,7 +199,6 @@ let settingsWindow = null;
 let peekWindow = null;
 let peekDismissTimeout = null;
 let tray = null;
-let last403Log = 0;
 let dockWidth = 1920;
 let scaledWidth = dockWidth;
 let scaledHeight = 190;
@@ -344,6 +252,39 @@ let showGraceUntil = Date.now() + 6000;
 let initialLaunchPending = true;
 
 let smtcProcess = null;
+const platformTrackHistory = new Map(); // platformId -> recent track array (max 25)
+
+function recordPlatformTrack(state) {
+  if (!state || !state.title || state.type === 'noSession') return;
+  const platform = (state.platform || 'spotify').toLowerCase();
+  const list = platformTrackHistory.get(platform) || [];
+  const normKey = `${state.title.toLowerCase().trim()}:::${(state.artist || '').toLowerCase().trim()}`;
+  const existingIdx = list.findIndex((t) => t.normKey === normKey);
+  const entry = {
+    id: `history-${platform}-${normKey}`,
+    normKey,
+    title: state.title,
+    artist: state.artist || 'Unknown Artist',
+    album: state.album || '',
+    albumArt: state.artBase64 || null,
+    duration_ms: state.durationMs || 0,
+    platform,
+    appName: state.appName || platform,
+    isHistory: true,
+    playedAt: Date.now(),
+  };
+
+  if (existingIdx === 0) {
+    // Keep existing artwork if new update omitted it
+    if (!entry.albumArt && list[0].albumArt) entry.albumArt = list[0].albumArt;
+    list[0] = entry;
+  } else {
+    if (existingIdx > 0) list.splice(existingIdx, 1);
+    list.unshift(entry);
+    if (list.length > 25) list.length = 25;
+  }
+  platformTrackHistory.set(platform, list);
+}
 let cachedSystemVolume = typeof initialSettings.audio?.lastSystemVolume === 'number'
   ? initialSettings.audio.lastSystemVolume
   : null;
@@ -353,10 +294,28 @@ let cachedSystemMute = typeof initialSettings.audio?.lastSystemMuted === 'boolea
 let cachedSpotifyVolume = typeof initialSettings.audio?.lastSpotifyVolume === 'number'
   ? initialSettings.audio.lastSpotifyVolume
   : null;
+let cachedAudioDevices = [];
 let hasReceivedRealSystemVolume = false;
 let pendingSystemVolumeResolvers = [];
+let pendingAudioDevicesResolvers = [];
 let lastSetSpotifyVolumeTime = 0;
 let lastSetSystemVolumeTime = 0;
+
+function resolveDevSmtcExePath(compressedPath, defaultDevPath) {
+  const candidates = [compressedPath, defaultDevPath].filter((p) => {
+    try { return fs.existsSync(p); } catch (_) { return false; }
+  });
+  if (candidates.length === 0) return compressedPath;
+  if (candidates.length === 1) return candidates[0];
+  candidates.sort((a, b) => {
+    try {
+      return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs;
+    } catch (_) {
+      return 0;
+    }
+  });
+  return candidates[0];
+}
 
 function startSmtcSidecar() {
   if (config.playbackBackend !== 'smtc') return;
@@ -366,7 +325,7 @@ function startSmtcSidecar() {
   const defaultDevPath = path.join(__dirname, 'smtc-bridge', 'bin', 'Release', 'net10.0-windows10.0.19041.0', 'win-x64', 'publish', 'smtc-bridge.exe');
   const exePath = app.isPackaged
     ? path.join(process.resourcesPath, 'smtc-bridge.exe')
-    : (fs.existsSync(compressedPath) ? compressedPath : defaultDevPath);
+    : resolveDevSmtcExePath(compressedPath, defaultDevPath);
   
   if (!fs.existsSync(exePath)) {
     console.error('[SMTC] Executable not found at:', exePath);
@@ -416,13 +375,19 @@ function startSmtcSidecar() {
               }
             });
           } catch (_) {}
-        } else if (state.type === 'spotifyVolume' && typeof state.volume === 'number' && state.volume >= 0) {
+        } else if ((state.type === 'spotifyVolume' || state.type === 'appVolume') && typeof state.volume === 'number' && state.volume >= 0) {
           if (Date.now() - lastSetSpotifyVolumeTime < 2500) {
             // Suppress echo bounce during active user adjustments
             return;
           }
           cachedSpotifyVolume = state.volume;
-          broadcastToDocks('spotify-volume-changed', { volume: cachedSpotifyVolume });
+          const appVolPayload = {
+            volume: cachedSpotifyVolume,
+            platform: state.platform || lastBroadcastedPlayerState?.platform || 'spotify',
+            appName: state.appName || lastBroadcastedPlayerState?.appName || 'Media Player',
+          };
+          broadcastToDocks('app-volume-changed', appVolPayload);
+          broadcastToDocks('spotify-volume-changed', appVolPayload);
           try {
             settingsStore.saveSettings({
               audio: {
@@ -430,9 +395,29 @@ function startSmtcSidecar() {
               }
             });
           } catch (_) {}
-        } else {
+        } else if (state.type === 'audioDevices') {
+          cachedAudioDevices = Array.isArray(state.devices) ? state.devices : [];
+          while (pendingAudioDevicesResolvers.length > 0) {
+            const resolve = pendingAudioDevicesResolvers.shift();
+            resolve(cachedAudioDevices);
+          }
+          broadcastToDocks('audio-devices-changed', cachedAudioDevices);
+          if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents) {
+            try {
+              settingsWindow.webContents.send('audio-devices-changed', cachedAudioDevices);
+            } catch (_) {}
+          }
+        } else if (state.type === 'appVolumeResult') {
+          // Acknowledgment event from smtc-bridge; do not overwrite lastBroadcastedPlayerState
+        } else if (state.type === 'nowPlaying' || state.type === 'noSession' || state.title !== undefined) {
           lastBroadcastedPlayerState = state;
+          recordPlatformTrack(state);
           broadcastToDocks('smtc-player-state', state);
+          if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents) {
+            try {
+              settingsWindow.webContents.send('smtc-player-state', state);
+            } catch (_) {}
+          }
           const isPlaying = state.isPlaying !== undefined ? !!state.isPlaying : (state.status === 'Playing');
           updatePlaybackDeepSleep(isPlaying);
           if (state.title && discordRPC) {
@@ -445,6 +430,8 @@ function startSmtcSidecar() {
               positionMs: state.positionMs,
               isPlaying: isPlaying,
               trackId: state.trackId,
+              platform: state.platform,
+              appName: state.appName,
             });
           }
         }
@@ -461,6 +448,45 @@ function startSmtcSidecar() {
       setTimeout(startSmtcSidecar, 3000); // restart on unexpected exit
     }
   });
+
+  syncSmtcPlatformConfig();
+}
+
+function syncSmtcPlatformConfig(settingsOverride = null) {
+  if (!smtcProcess || !smtcProcess.stdin) return;
+  try {
+    const s = settingsOverride || settingsStore.loadSettings();
+    const pCfg = s.platforms || {};
+    const enabledMap = pCfg.enabled || {};
+    const enabledPlatforms = Object.keys(enabledMap).filter((k) => enabledMap[k] !== false);
+    sendSmtcCommand({
+      cmd: 'setPlatformConfig',
+      switchMode: pCfg.switchMode || 'auto',
+      pinnedPlatform: pCfg.pinnedPlatform || 'auto',
+      enabledPlatforms: enabledPlatforms.length > 0
+        ? enabledPlatforms
+        : ['spotify', 'ytmusic', 'applemusic', 'tidal', 'deezer', 'soundcloud', 'amazonmusic', 'local'],
+    });
+  } catch (err) {
+    console.warn('[SMTC] syncSmtcPlatformConfig warning:', err.message);
+  }
+}
+
+function openPlatformTarget(platformId) {
+  const targetMap = {
+    spotify: 'spotify:',
+    ytmusic: 'https://music.youtube.com',
+    applemusic: 'https://music.apple.com',
+    tidal: 'https://listen.tidal.com',
+    deezer: 'https://www.deezer.com',
+    soundcloud: 'https://soundcloud.com',
+    amazonmusic: 'https://music.amazon.com',
+    youtube: 'https://www.youtube.com',
+  };
+  const key = (platformId || lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
+  const target = targetMap[key] || 'spotify:';
+  shell.openExternal(target);
+  return { ok: true };
 }
 
 function sendSmtcCommand(cmdObj) {
@@ -543,7 +569,16 @@ function createDockWindowForDisplay(display) {
       win.webContents.send('system-volume-changed', { volume: cachedSystemVolume, isMuted: cachedSystemMute });
     }
     if (cachedSpotifyVolume !== null) {
-      win.webContents.send('spotify-volume-changed', { volume: cachedSpotifyVolume });
+      const initAppVol = {
+        volume: cachedSpotifyVolume,
+        platform: lastBroadcastedPlayerState?.platform || 'spotify',
+        appName: lastBroadcastedPlayerState?.appName || 'Media Player',
+      };
+      win.webContents.send('app-volume-changed', initAppVol);
+      win.webContents.send('spotify-volume-changed', initAppVol);
+    }
+    if (cachedAudioDevices.length > 0) {
+      win.webContents.send('audio-devices-changed', cachedAudioDevices);
     }
     if (lastExtractedAccent) {
       win.webContents.send('extracted-accent-sync', lastExtractedAccent);
@@ -949,206 +984,71 @@ function createWindow() {
     ipcMain.handle('show-dock', () => showDock());
     ipcMain.handle('hide-dock', (_, force) => hideDock(force));
 
-  // Spotify PKCE login
-  ipcMain.handle('spotify-login', async () => {
+  // Zero-Auth Public Catalog Queue (merges Session History with Deezer/iTunes related tracks)
+  async function handleGetMediaQueue(_, currentTrack) {
     try {
-      await SpotifyAuth.login(spotifyConfig, tokenStore);
-      broadcastToDocks('spotify-login-done');
-      if (settingsWindow && !settingsWindow.isDestroyed()) {
-        settingsWindow.webContents.send('spotify-login-done');
-      }
-      return { ok: true };
-    } catch (err) {
-      console.error('[main] Spotify login error:', err);
-      return { ok: false, error: err.message || 'Login failed' };
-    }
-  });
+      const activeTrack = currentTrack || lastBroadcastedPlayerState;
+      const activePlatform = (activeTrack?.platform || lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
+      const historyList = (platformTrackHistory.get(activePlatform) || []).map(({ normKey, ...rest }) => rest);
 
-  ipcMain.handle('spotify-has-tokens', () => tokenStore.hasTokens());
-
-  ipcMain.on('spotify-logout', () => {
-    tokenStore.clearTokens();
-    broadcastToDocks('spotify-logout-done');
-    if (settingsWindow && !settingsWindow.isDestroyed()) {
-      settingsWindow.webContents.send('spotify-logout-done');
-    }
-  });
-
-  function log403Once(err) {
-    if (err.status === 403 && Date.now() - last403Log > 60000) {
-      last403Log = Date.now();
-      console.error('[Spotify] 403:', err.message);
-    }
-  }
-
-  ipcMain.handle('spotify-get-player', async () => {
-    try {
-      const body = await SpotifyAPI.getPlayer(tokenStore, spotifyConfig);
-      const normalized = normalizePlayerState(body);
-      if (normalized && normalized.contextUri) {
-        try {
-          normalized.contextTitle = await resolveContextTitle(tokenStore, spotifyConfig, normalized.contextUri);
-        } catch (_) {}
-      }
-      // Log when we get a response but no track (for debugging)
-      if (body && !body.item) {
-        console.log('[Spotify] Got player state but item is null. Device:', body.device?.name, 'Playing:', body.is_playing);
-      }
-      return normalized;
-    } catch (err) {
-      log403Once(err);
-      if (err.status === 204 || err.status === 404) {
-        console.log('[Spotify] No active device (204/404)');
-        return null;
-      }
-      if (err.status === 429) {
-        // Rate limited - return null gracefully, don't spam logs
-        const retryAfter = err.retryAfter ? Math.ceil(err.retryAfter / 1000) : 'unknown';
-        console.log(`[Spotify] Rate limited (429). Retry after ${retryAfter}s`);
-        return null; // Return null instead of throwing so UI doesn't break
-      }
-      if (err.status === 401) throw new Error('Not authenticated');
-      console.error('[Spotify] getPlayer error:', err.status, err.message);
-      throw err;
-    }
-  });
-
-const contextTitleCache = new Map();
-const CONTEXT_TITLE_TTL = 10 * 60 * 1000; // 10 minutes cache
-
-async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
-  if (!contextUri || typeof contextUri !== 'string') return null;
-
-  const cached = contextTitleCache.get(contextUri);
-  if (cached && Date.now() - cached.ts < CONTEXT_TITLE_TTL) {
-    return cached.title;
-  }
-
-  let title = null;
-  const pMatch = contextUri.match(/playlist[:/]([a-zA-Z0-9]+)/);
-  const aMatch = contextUri.match(/album[:/]([a-zA-Z0-9]+)/);
-
-  if (pMatch) {
-    const playlistId = pMatch[1];
-    try {
-      const pInfo = await SpotifyAPI.getPlaylist(tokenStore, spotifyConfig, playlistId, 'name');
-      if (pInfo && pInfo.name) {
-        title = `Playlist: ${pInfo.name}`;
-      }
-    } catch (err) {
-      console.warn('[main] Failed to fetch playlist name:', err.message);
-      title = 'Playlist';
-    }
-  } else if (aMatch) {
-    const albumId = aMatch[1];
-    try {
-      const aInfo = await SpotifyAPI.getAlbum(tokenStore, spotifyConfig, albumId);
-      if (aInfo && aInfo.name) {
-        title = `Album: ${aInfo.name}`;
-      }
-    } catch (err) {
-      console.warn('[main] Failed to fetch album name:', err.message);
-      title = 'Album';
-    }
-  } else if (contextUri.includes(':artist:') || contextUri.includes('/artist/')) {
-    title = 'Artist Radio';
-  } else if (contextUri.includes('collection')) {
-    title = 'Playlist: Liked Songs';
-  }
-
-  if (title) {
-    contextTitleCache.set(contextUri, { title, ts: Date.now() });
-  }
-  return title;
-}
-
-  ipcMain.handle('spotify-get-queue', async (event, currentTrack) => {
-    try {
-      if (tokenStore.hasTokens()) {
-        let playlistOrAlbumTitle = null;
-        let contextUri = null;
-        try {
-          const player = await SpotifyAPI.getPlayer(tokenStore, spotifyConfig);
-          contextUri = player?.context?.uri || player?.contextUri || currentTrack?.contextUri || null;
-          if (contextUri) {
-            playlistOrAlbumTitle = await resolveContextTitle(tokenStore, spotifyConfig, contextUri);
-          } else if (player?.item?.album?.name || currentTrack?.album) {
-            playlistOrAlbumTitle = `Album: ${player?.item?.album?.name || currentTrack?.album}`;
-          }
-        } catch (err) {
-          console.warn('[main] getPlayer context fetch:', err.message);
-        }
-
-        // 1. Try Spotify live user queue (/me/player/queue)
-        try {
-          const body = await SpotifyAPI.getQueue(tokenStore, spotifyConfig);
-          if (body && Array.isArray(body.queue) && body.queue.length > 0) {
-            const normalized = normalizeQueue(body, playlistOrAlbumTitle, contextUri);
-            if (normalized.items && normalized.items.length > 0) {
-              return normalized;
-            }
-          }
-        } catch (err) {
-          console.warn('[main] SpotifyAPI.getQueue:', err.message);
-        }
-
-        // 2. If user queue returned empty, fetch the active context's tracks directly!
-        if (contextUri) {
-          try {
-            const pMatch = contextUri.match(/playlist[:/]([a-zA-Z0-9]+)/);
-            const aMatch = contextUri.match(/album[:/]([a-zA-Z0-9]+)/);
-            if (pMatch) {
-              const playlistId = pMatch[1];
-              const pData = await SpotifyAPI.getPlaylist(tokenStore, spotifyConfig, playlistId);
-              const rawTracks = (pData?.tracks?.items || []).map((i) => i.track || i).filter(Boolean);
-              if (rawTracks.length > 0) {
-                const normalized = normalizeQueue({ queue: rawTracks }, playlistOrAlbumTitle || `Playlist: ${pData.name}`, contextUri);
-                if (normalized.items && normalized.items.length > 0) {
-                  return normalized;
-                }
-              }
-            } else if (aMatch) {
-              const albumId = aMatch[1];
-              const aData = await SpotifyAPI.getAlbum(tokenStore, spotifyConfig, albumId);
-              const rawTracks = (aData?.tracks?.items || []).filter(Boolean);
-              if (rawTracks.length > 0) {
-                const normalized = normalizeQueue({ queue: rawTracks }, playlistOrAlbumTitle || `Album: ${aData.name}`, contextUri);
-                if (normalized.items && normalized.items.length > 0) {
-                  return normalized;
-                }
-              }
-            }
-          } catch (ctxErr) {
-            console.warn('[main] Context tracks query failed:', ctxErr.message);
-          }
-        }
-
-        // 3. Fallback to recently played
-        try {
-          const recent = await SpotifyAPI.getRecentlyPlayed(tokenStore, spotifyConfig);
-          const normalized = normalizeQueue(recent, null, contextUri);
-          if (normalized.items && normalized.items.length > 0) {
-            return normalized;
-          }
-        } catch (_) {}
+      let related = { items: [], source: 'Queue' };
+      const title = activeTrack?.title || activeTrack?.name || '';
+      const artist = activeTrack?.artist || '';
+      const album = activeTrack?.album || '';
+      if (title) {
+        related = await CatalogService.getRelatedQueue(title, artist, album);
       }
 
-      // 4. Fallback source using client credentials (album / movie soundtrack tracks)
-      if (currentTrack && (currentTrack.title || currentTrack.name)) {
-        const title = currentTrack.title || currentTrack.name;
-        const artist = currentTrack.artist || '';
-        const fallback = await SpotifyAPI.getFallbackQueue(spotifyConfig, title, artist);
-        if (fallback.items && fallback.items.length > 0) {
-          return fallback;
+      const recentHistory = historyList.slice(0, 10);
+      const chronologicalHistory = recentHistory.length > 0
+        ? [...recentHistory.slice(1).reverse(), recentHistory[0]].map((item, idx, arr) => ({
+            ...item,
+            isHistory: true,
+            isCurrent: idx === arr.length - 1,
+          }))
+        : [];
+
+      const seen = new Set();
+      const merged = [];
+
+      for (const item of chronologicalHistory) {
+        const key = `${(item.title || '').toLowerCase().trim()}:::${(item.artist || '').toLowerCase().trim()}`;
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          merged.push(item);
         }
       }
 
-      return { items: [], source: 'Queue' };
+      for (const item of (related?.items || [])) {
+        const key = `${(item.title || '').toLowerCase().trim()}:::${(item.artist || '').toLowerCase().trim()}`;
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          merged.push({
+            ...item,
+            isRelated: true,
+          });
+        }
+      }
+
+      const appLabel = activeTrack?.appName || activePlatform;
+      const source = (related?.items?.length > 0 && related.source && related.source !== 'Queue')
+        ? related.source
+        : (chronologicalHistory.length > 0 ? `Session History · ${appLabel}` : 'Queue');
+
+      return {
+        items: merged.slice(0, 30),
+        source,
+        platform: activePlatform,
+        appName: appLabel,
+      };
     } catch (err) {
-      console.error('[main] spotify-get-queue fatal:', err.message);
+      console.error('[main] media-get-queue fatal:', err.message);
       return { items: [], source: 'Queue' };
     }
-  });
+  }
+
+  ipcMain.handle('media-get-queue', handleGetMediaQueue);
+  ipcMain.handle('spotify-get-queue', handleGetMediaQueue);
 
   function cleanLyricsString(str) {
     if (!str) return '';
@@ -1285,7 +1185,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     return { valid: true, lines, isSynced: true, score: totalScore };
   }
 
-  ipcMain.handle('spotify-get-lyrics', async (_, track) => {
+  async function handleGetLyrics(_, track) {
     if (!track || (!track.title && !track.name)) {
       return { lines: [], provider: null };
     }
@@ -1306,7 +1206,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
       let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}`;
       if (duration > 0) url += `&duration=${Math.round(duration)}`;
       if (cleanAlbum) url += `&album_name=${encodeURIComponent(cleanAlbum)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent } });
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         const data = await res.json();
         const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
@@ -1321,7 +1221,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     try {
       let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
       if (duration > 0) url += `&duration=${Math.round(duration)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent } });
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         const data = await res.json();
         const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
@@ -1335,7 +1235,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     // Layer 3: Clean Title + Primary Artist (without duration param, duration verified post-fetch)
     try {
       const url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent } });
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         const data = await res.json();
         const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
@@ -1349,7 +1249,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     // Layer 4: Field Search (/api/search?track_name=...&artist_name=...)
     try {
       const url = `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent } });
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         const results = await res.json();
         if (Array.isArray(results) && results.length > 0) {
@@ -1372,7 +1272,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     try {
       const query = `${cleanTitle} ${primaryArtist}`.trim();
       const url = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent } });
+      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
       if (res.ok) {
         const results = await res.json();
         if (Array.isArray(results) && results.length > 0) {
@@ -1393,173 +1293,108 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
 
     console.log('[Lyrics] Multi-layer verification exhausted. No verified lyrics found for track:', cleanTitle);
     return { lines: [], provider: null };
-  });
+  }
 
-  ipcMain.handle('spotify-play', () => SpotifyAPI.play(tokenStore, spotifyConfig));
-  ipcMain.handle('spotify-play-track', async (_, payload) => {
-    const uri = typeof payload === 'string' ? payload : payload?.uri;
-    let contextUri = typeof payload === 'object' ? payload?.contextUri : null;
-    if (!uri) return { ok: false, error: 'No URI provided' };
-    console.log('[main] spotify-play-track called with uri:', uri, 'context:', contextUri);
+  ipcMain.handle('media-get-lyrics', handleGetLyrics);
+  ipcMain.handle('spotify-get-lyrics', handleGetLyrics);
 
-    const cleanUri = uri.replace(/:play$/i, '');
-    const spotifyUri = cleanUri.startsWith('spotify:') ? cleanUri : `spotify:track:${cleanUri}`;
-
-    if (tokenStore.hasTokens()) {
-      try {
-        // Detect active context if not explicitly passed
-        if (!contextUri) {
-          try {
-            const player = await SpotifyAPI.getPlayer(tokenStore, spotifyConfig);
-            if (player?.context?.uri) {
-              contextUri = player.context.uri;
-            }
-          } catch (_) {}
-        }
-
-        // If we have a playlist/album/artist context, play with offset to preserve the ongoing playlist queue!
-        if (contextUri && (contextUri.includes(':playlist:') || contextUri.includes(':album:') || contextUri.includes(':artist:'))) {
-          try {
-            await SpotifyAPI.play(tokenStore, spotifyConfig, {
-              context_uri: contextUri,
-              offset: { uri: spotifyUri },
-            });
-            console.log('[main] spotify-play-track succeeded via playlist offset play');
-            return { ok: true };
-          } catch (ctxErr) {
-            console.warn('[main] Context-based play failed, trying fallback to single uri:', ctxErr.message);
-          }
-        }
-
-        // Fallback to single track
-        await SpotifyAPI.play(tokenStore, spotifyConfig, { uris: [spotifyUri] });
-        console.log('[main] spotify-play-track succeeded via Web API single track');
-        return { ok: true };
-      } catch (err) {
-        console.warn('[main] Web API play failed:', err.message);
-        return { ok: false, error: err.message };
-      }
-    }
-
-    return { ok: false, error: 'No Spotify Web API tokens' };
-  });
-  ipcMain.handle('spotify-pause', () => SpotifyAPI.pause(tokenStore, spotifyConfig));
-  ipcMain.handle('spotify-skip-next', () => SpotifyAPI.skipNext(tokenStore, spotifyConfig));
-  ipcMain.handle('spotify-skip-previous', () => SpotifyAPI.skipPrevious(tokenStore, spotifyConfig));
-  let spotifyWebVolumeDebounceTimer = null;
-  ipcMain.handle('spotify-set-volume', async (_, volume) => {
-    const clamped = Math.max(0, Math.min(100, Math.round(volume)));
+  // Per-App Audio Session Volume (Pure Windows WASAPI via smtc-bridge)
+  function handleSetAppVolume(_, payload) {
+    const rawVolume = typeof payload === 'object' && payload !== null ? payload.volume : payload;
+    const clamped = Math.max(0, Math.min(100, Math.round(Number(rawVolume) || 0)));
     cachedSpotifyVolume = clamped;
     lastSetSpotifyVolumeTime = Date.now();
 
-    // 1. Instantly control local Spotify desktop audio session via native Windows WASAPI (0ms hardware latency)
     if (smtcProcess && smtcProcess.stdin) {
-      sendSmtcCommand({ cmd: 'setSpotifyVolume', volume: clamped });
+      sendSmtcCommand({ cmd: 'setAppVolume', volume: clamped });
     }
 
-    // Broadcast volume update to all docks so UI stays reactive
-    broadcastToDocks('spotify-volume-changed', { volume: clamped });
+    const activePlatform = (lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
+    const appName = lastBroadcastedPlayerState?.appName || 'Media Player';
+    const volPayload = {
+      volume: clamped,
+      platform: activePlatform,
+      appName,
+    };
+    broadcastToDocks('app-volume-changed', volPayload);
+    broadcastToDocks('spotify-volume-changed', volPayload);
 
-    // 2. Debounced asynchronous background sync with Spotify Web API (controls active Spotify Connect device)
-    if (tokenStore.hasTokens()) {
-      if (spotifyWebVolumeDebounceTimer) clearTimeout(spotifyWebVolumeDebounceTimer);
-      spotifyWebVolumeDebounceTimer = setTimeout(async () => {
-        try {
-          await SpotifyAPI.setVolume(tokenStore, spotifyConfig, clamped);
-        } catch (err) {
-          console.warn('[main] Spotify Web API setVolume warning:', err.message);
-        }
-      }, 200);
-    }
+    try {
+      settingsStore.saveSettings({ audio: { lastSpotifyVolume: clamped } });
+    } catch (_) {}
 
     return { ok: true, volume: clamped };
-  });
-  ipcMain.handle('spotify-seek', (_, positionMs) => SpotifyAPI.seek(tokenStore, spotifyConfig, positionMs));
-  ipcMain.handle('spotify-set-shuffle', (_, state) => SpotifyAPI.setShuffle(tokenStore, spotifyConfig, state));
-  ipcMain.handle('spotify-set-repeat', (_, state) => SpotifyAPI.setRepeat(tokenStore, spotifyConfig, state));
-  ipcMain.handle('spotify-get-current-user', () => SpotifyAPI.getCurrentUser(tokenStore, spotifyConfig));
-  ipcMain.handle('spotify-get-devices', async () => {
-    try {
-      return await SpotifyAPI.getDevices(tokenStore, spotifyConfig);
-    } catch (err) {
-      if (err.status === 429) {
-        // Rate limited - return empty array gracefully
-        console.log('[Spotify] Rate limited (429) on getDevices');
-        return { devices: [] };
-      }
-      if (err.status === 401) throw new Error('Not authenticated');
-      throw err;
-    }
-  });
-  ipcMain.handle('spotify-transfer-playback', (_, deviceIds, play) =>
-    SpotifyAPI.transferPlayback(tokenStore, spotifyConfig, deviceIds, play)
-  );
-
-  async function resolveCanonicalTrackId(trackId, title, artist) {
-    if (trackId && typeof trackId === 'string' && !trackId.startsWith('smtc-')) {
-      return trackId;
-    }
-    if (!title) return null;
-    try {
-      const cleanT = (title || '')
-        .replace(/\s*[\(\[](feat|ft|with|remaster|mix|version|deluxe|bonus|radio|edit|live).*?[\)\]]/gi, '')
-        .trim();
-      const cleanA = (artist || '').split(/[,&]/)[0].trim();
-      const query = `${cleanT} ${cleanA}`.trim();
-      const track = await SpotifyAPI.searchTrack(spotifyConfig, query);
-      return track?.id || null;
-    } catch (_) {
-      return null;
-    }
   }
 
-  ipcMain.handle('spotify-check-saved-tracks', async (_, payload) => {
-    if (!tokenStore.hasTokens()) return [];
-    try {
-      const { trackId, title, artist } = typeof payload === 'object' ? payload : { trackId: payload };
-      const canonicalId = await resolveCanonicalTrackId(trackId, title, artist);
-      if (!canonicalId) return [];
-      return await SpotifyAPI.checkUserSavedTracks(tokenStore, spotifyConfig, [canonicalId]);
-    } catch (err) {
-      return [];
+  function handleGetAppVolume() {
+    if (smtcProcess && smtcProcess.stdin) {
+      sendSmtcCommand({ cmd: 'getAppVolume' });
     }
+    return { volume: cachedSpotifyVolume ?? 50 };
+  }
+
+  ipcMain.handle('set-app-volume', handleSetAppVolume);
+  ipcMain.handle('spotify-set-volume', handleSetAppVolume);
+  ipcMain.handle('get-app-volume', handleGetAppVolume);
+  ipcMain.handle('get-spotify-volume', handleGetAppVolume);
+
+  // Local Persistent Favorites IPCs
+  ipcMain.handle('favorites-list', () => favoritesStore.getFavorites());
+  ipcMain.handle('favorites-check', (_, payload) => favoritesStore.isFavorite(payload));
+  ipcMain.handle('favorites-toggle', (_, payload, shouldSave) => {
+    const result = favoritesStore.toggleFavorite(payload, shouldSave);
+    if (result && result.ok) {
+      const eventPayload = {
+        favorites: result.favorites,
+        isFavorite: result.isFavorite,
+        item: result.item || null,
+      };
+      broadcastToDocks('favorites-changed', eventPayload);
+      if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents) {
+        try {
+          settingsWindow.webContents.send('favorites-changed', eventPayload);
+        } catch (_) {}
+      }
+    }
+    return result;
   });
 
-  ipcMain.handle('spotify-save-track', async (_, payload) => {
-    if (!tokenStore.hasTokens()) return { ok: false, error: 'Not authenticated' };
-    try {
-      const { trackId, title, artist } = typeof payload === 'object' ? payload : { trackId: payload };
-      const canonicalId = await resolveCanonicalTrackId(trackId, title, artist);
-      if (!canonicalId) return { ok: false, error: 'Track not found' };
-      await SpotifyAPI.saveUserTracks(tokenStore, spotifyConfig, [canonicalId]);
-      return { ok: true, trackId: canonicalId };
-    } catch (err) {
-      return { ok: false, error: err.message };
+  // Windows CoreAudio Output Device Enumeration & Switching IPCs
+  ipcMain.handle('get-audio-devices', async () => {
+    if (smtcProcess && smtcProcess.stdin) {
+      sendSmtcCommand({ cmd: 'getAudioDevices' });
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          resolve(cachedAudioDevices);
+        }, 800);
+        pendingAudioDevicesResolvers.push((devs) => {
+          clearTimeout(timer);
+          resolve(devs);
+        });
+      });
     }
+    return cachedAudioDevices;
   });
 
-  ipcMain.handle('spotify-remove-track', async (_, payload) => {
-    if (!tokenStore.hasTokens()) return { ok: false, error: 'Not authenticated' };
-    try {
-      const { trackId, title, artist } = typeof payload === 'object' ? payload : { trackId: payload };
-      const canonicalId = await resolveCanonicalTrackId(trackId, title, artist);
-      if (!canonicalId) return { ok: false, error: 'Track not found' };
-      await SpotifyAPI.removeUserTracks(tokenStore, spotifyConfig, [canonicalId]);
-      return { ok: true, trackId: canonicalId };
-    } catch (err) {
-      return { ok: false, error: err.message };
+  ipcMain.handle('set-audio-device', async (_, payload) => {
+    const deviceId = typeof payload === 'string' ? payload : payload?.deviceId;
+    if (!deviceId || typeof deviceId !== 'string') {
+      return { ok: false, error: 'deviceId is required' };
     }
-  });
-
-  ipcMain.handle('spotify-get-audio-features', async (_, payload) => {
-    try {
-      const { trackId, title, artist } = typeof payload === 'object' && payload !== null ? payload : { trackId: payload };
-      const canonicalId = await resolveCanonicalTrackId(trackId, title, artist);
-      if (!canonicalId) return null;
-      return await SpotifyAPI.getAudioFeatures(tokenStore, spotifyConfig, canonicalId);
-    } catch (_) {
-      return null;
+    if (!smtcProcess || !smtcProcess.stdin) {
+      return { ok: false, error: 'SMTC audio bridge unavailable' };
     }
+    sendSmtcCommand({ cmd: 'setAudioDevice', deviceId });
+    const updatedDevices = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        resolve(cachedAudioDevices);
+      }, 800);
+      pendingAudioDevicesResolvers.push((devs) => {
+        clearTimeout(timer);
+        resolve(devs);
+      });
+    });
+    return { ok: true, deviceId, devices: updatedDevices };
   });
 
   // SMTC IPC Commands
@@ -1591,6 +1426,20 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     return { ok: true };
   });
   ipcMain.handle('smtc-seek', (_, positionMs) => sendSmtcCommand({ cmd: 'seek', positionMs }));
+  ipcMain.handle('smtc-set-shuffle', (_, state) => {
+    sendSmtcCommand({ cmd: 'setShuffle', state: !!state });
+    return { ok: true, state: !!state };
+  });
+  ipcMain.handle('smtc-set-repeat', (_, state) => {
+    const normalized = state === 'track' ? 'track' : (state === 'context' || state === 'list' ? 'context' : 'off');
+    sendSmtcCommand({ cmd: 'setRepeat', state: normalized });
+    return { ok: true, state: normalized };
+  });
+  ipcMain.handle('smtc-switch-session', (_, sessionId) => {
+    sendSmtcCommand({ cmd: 'switchSession', sessionId });
+    return { ok: true };
+  });
+  ipcMain.handle('smtc-get-state', () => lastBroadcastedPlayerState);
 
   ipcMain.handle('get-playback-backend', () => config.playbackBackend || 'smtc');
 
@@ -1611,13 +1460,6 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
       });
     }
     return { volume: cachedSystemVolume ?? 50, isMuted: cachedSystemMute };
-  });
-
-  ipcMain.handle('get-spotify-volume', async () => {
-    if (smtcProcess && smtcProcess.stdin) {
-      sendSmtcCommand({ cmd: 'getSpotifyVolume' });
-    }
-    return { volume: cachedSpotifyVolume ?? 50 };
   });
 
   ipcMain.handle('set-system-volume', async (_, volume) => {
@@ -1715,11 +1557,15 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
         discordRPC.setClientId(newSettings.behavior.discordClientId);
       }
     }
+    if (newSettings && newSettings.platforms) {
+      syncSmtcPlatformConfig(updated);
+    }
     updateTrayMenu();
     return updated;
   });
   ipcMain.handle('reset-settings', () => {
     const def = settingsStore.resetSettings();
+    syncSmtcPlatformConfig(def);
     syncDockWindows();
     broadcastToDocks('settings-changed', def);
     if (isSettingsActive()) showDock();
@@ -1770,6 +1616,7 @@ async function resolveContextTitle(tokenStore, spotifyConfig, contextUri) {
     shell.openExternal('spotify:');
     return { ok: true };
   });
+  ipcMain.handle('open-platform-app', (_, platformId) => openPlatformTarget(platformId));
   ipcMain.handle('open-external-url', (_, targetUrl) => {
     if (typeof targetUrl === 'string' && (targetUrl.startsWith('https://') || targetUrl.startsWith('http://'))) {
       shell.openExternal(targetUrl);
@@ -1947,6 +1794,12 @@ function openSettingsWindow() {
       height: currentDockBounds.height,
       mode: currentDockBounds.mode,
     });
+    if (lastBroadcastedPlayerState) {
+      settingsWindow.webContents.send('smtc-player-state', lastBroadcastedPlayerState);
+    }
+    if (cachedAudioDevices.length > 0) {
+      settingsWindow.webContents.send('audio-devices-changed', cachedAudioDevices);
+    }
   });
 
   // Keep dock visible and unminimized whenever settings window is restored, shown, focused, or maximized
@@ -2338,10 +2191,8 @@ function buildTrayMenu() {
     },
     { type: 'separator' },
     {
-      label: 'Open Spotify App',
-      click: () => {
-        shell.openExternal('spotify:');
-      },
+      label: `Open ${lastBroadcastedPlayerState?.appName || 'Music Player'}`,
+      click: () => openPlatformTarget(lastBroadcastedPlayerState?.platform),
     },
     { type: 'separator' },
     ...getUpdateTrayMenuItems(),

@@ -8,15 +8,21 @@ import {
   Repeat,
   Repeat1,
   Monitor,
+  Headphones,
+  Speaker,
+  Tv,
+  Bluetooth,
+  Check,
   Heart,
   Volume1,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import MarqueeText from './MarqueeText';
-import SpotifyService from '../services/SpotifyService';
+import MediaService from '../services/SpotifyService';
 import CircularAudioVisualizer from './CircularAudioVisualizer';
 import { useSettings } from '../context/SettingsContext';
+import { getPlatformMeta } from '../utils/platforms';
 
 const FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&auto=format&fit=crop&q=80';
 
@@ -211,37 +217,50 @@ const NowPlaying = ({
 
   const [showDevices, setShowDevices] = useState(false);
   const [isLiked, setIsLiked] = useState(false);
+  const deviceMenuRef = useRef(null);
 
-  // Synchronize Like/Heart status with Spotify library and persistent cache
+  const platformMeta = getPlatformMeta(track?.platform, track?.appName);
+  const canShuffle = !!track?.canShuffle;
+  const canRepeat = !!track?.canRepeat;
+
+  // Close dropdown menu when clicking outside
   useEffect(() => {
+    if (!showDevices) return;
+    const handleOutside = (e) => {
+      if (deviceMenuRef.current && !deviceMenuRef.current.contains(e.target)) {
+        setShowDevices(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    return () => window.removeEventListener('pointerdown', handleOutside);
+  }, [showDevices]);
+
+  // Synchronize Like/Heart status with persistent local Favorites IPC across all platforms
+  useEffect(() => {
+    let active = true;
     if (!track || !track.title) {
       setIsLiked(false);
       return;
     }
 
-    const trackKey = `${(track.title || '').toLowerCase().trim()}:::${(track.artist || '').toLowerCase().trim()}`;
-    try {
-      const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-      if (typeof local[trackKey] === 'boolean') {
-        setIsLiked(local[trackKey]);
-      }
-    } catch (_) {}
+    const syncFavorite = () => {
+      MediaService.isFavorite({
+        title: track.title,
+        artist: track.artist,
+      }).then((liked) => {
+        if (active) setIsLiked(!!liked);
+      }).catch(() => {});
+    };
 
-    SpotifyService.checkSavedTracks({
-      trackId: track.id,
-      title: track.title,
-      artist: track.artist,
-    }).then((res) => {
-      if (Array.isArray(res) && res.length > 0) {
-        const liked = !!res[0];
-        setIsLiked(liked);
-        try {
-          const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-          local[trackKey] = liked;
-          localStorage.setItem('ksync_liked_tracks', JSON.stringify(local));
-        } catch (_) {}
-      }
-    }).catch(() => {});
+    syncFavorite();
+    const unsub = MediaService.onFavoritesChanged(() => {
+      syncFavorite();
+    });
+
+    return () => {
+      active = false;
+      if (typeof unsub === 'function') unsub();
+    };
   }, [track?.id, track?.title, track?.artist]);
 
   const handleToggleLike = async (e) => {
@@ -251,24 +270,21 @@ const NowPlaying = ({
     const nextLiked = !isLiked;
     setIsLiked(nextLiked);
 
-    const trackKey = `${(track.title || '').toLowerCase().trim()}:::${(track.artist || '').toLowerCase().trim()}`;
-    try {
-      const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-      local[trackKey] = nextLiked;
-      localStorage.setItem('ksync_liked_tracks', JSON.stringify(local));
-    } catch (_) {}
-
     const payload = {
-      trackId: track.id,
       title: track.title,
       artist: track.artist,
+      album: track.album,
+      albumArt: track.albumArt,
+      duration_ms: track.durationMs || track.duration_ms || (duration ? Math.round(duration * 1000) : 0),
+      platform: track.platform,
+      appName: track.appName,
+      sourceUrl: track.sourceUrl || null,
     };
 
     try {
-      if (nextLiked) {
-        await SpotifyService.saveTrack(payload);
-      } else {
-        await SpotifyService.removeTrack(payload);
+      const res = await MediaService.toggleFavorite(payload, nextLiked);
+      if (res && typeof res.isFavorite === 'boolean') {
+        setIsLiked(res.isFavorite);
       }
     } catch (err) {
       console.warn('[NowPlaying] toggle like error:', err);
@@ -360,7 +376,6 @@ const NowPlaying = ({
       setTrackBpm(120);
       return;
     }
-    let isMounted = true;
     if (typeof track.tempo === 'number' && track.tempo > 40) {
       setTrackBpm(Math.round(track.tempo));
       return;
@@ -369,15 +384,6 @@ const NowPlaying = ({
       setTrackBpm(Math.round(track.bpm));
       return;
     }
-    SpotifyService.getAudioFeatures({
-      trackId: track.id,
-      title: track.title,
-      artist: track.artist,
-    }).then((features) => {
-      if (isMounted && features && typeof features.tempo === 'number' && features.tempo > 40) {
-        setTrackBpm(Math.round(features.tempo));
-      }
-    }).catch(() => {});
 
     let hash = 0;
     const str = `${track.title || ''} ${track.artist || ''}`;
@@ -386,8 +392,7 @@ const NowPlaying = ({
       hash |= 0;
     }
     setTrackBpm(95 + (Math.abs(hash) % 45));
-    return () => { isMounted = false; };
-  }, [track?.id, track?.title, track?.artist]);
+  }, [track?.id, track?.title, track?.artist, track?.tempo, track?.bpm]);
 
   // Synchronized reset on track change (disabling backward sweep transition)
   const lastTrackIdRef = useRef(track?.id || track?.title);
@@ -473,7 +478,23 @@ const NowPlaying = ({
   };
 
   const deviceList = Array.isArray(devices) ? devices : [];
-  const currentDevice = deviceList.find((d) => d.id === currentDeviceId) || deviceList[0];
+  const currentDevice = deviceList.find((d) => d.isDefault || d.id === currentDeviceId) || deviceList[0];
+
+  const getAudioDeviceIcon = (type) => {
+    switch ((type || '').toLowerCase()) {
+      case 'headphones':
+        return Headphones;
+      case 'bluetooth':
+        return Bluetooth;
+      case 'tv':
+        return Tv;
+      case 'speaker':
+        return Speaker;
+      default:
+        return Monitor;
+    }
+  };
+  const ActiveDeviceIcon = getAudioDeviceIcon(currentDevice?.type);
 
   return (
     <div className="now-playing-compact">
@@ -482,7 +503,7 @@ const NowPlaying = ({
         onClick={toggleCircleArt}
         role="button"
         tabIndex={0}
-        title={isCircleArt ? "Click to switch to standard album art" : "Click to switch to rotating circular vinyl art"}
+        aria-label={isCircleArt ? "Switch to standard album art" : "Switch to rotating circular vinyl art"}
       >
         {/* Dynamic Circular Audio Spectrum Visualizer (on rotating circular vinyl) */}
         {isCircleArt && (
@@ -541,7 +562,7 @@ const NowPlaying = ({
               gap={36}
             />
             <MarqueeText
-              text={track?.artist || 'Open Spotify to listen'}
+              text={track?.artist || 'Play music on Spotify, YT Music, or any player'}
               className="track-artist"
               speed={26}
               gap={30}
@@ -554,8 +575,7 @@ const NowPlaying = ({
               type="button"
               className={`icon-mini-btn ${isLiked ? 'active-like' : ''}`}
               onClick={handleToggleLike}
-              title={isLiked ? "Remove from Your Library" : "Save to Your Library"}
-              aria-label={isLiked ? "Unlike" : "Like"}
+              aria-label={isLiked ? "Remove from Favorites" : "Save to Favorites"}
             >
               <Heart 
                 size={16} 
@@ -564,40 +584,46 @@ const NowPlaying = ({
               />
             </button>
 
-            {/* Device Picker */}
+            {/* Windows Audio Output Device Picker */}
             {deviceList.length > 0 && (
-              <div className="device-menu-wrap">
+              <div className="device-menu-wrap" ref={deviceMenuRef}>
                 <button
                   type="button"
                   className="icon-mini-btn"
                   onClick={() => setShowDevices(!showDevices)}
-                  title={currentDevice ? `Playing on ${currentDevice.name}` : 'Select device'}
-                  aria-label="Devices"
+                  aria-label="Audio Output Devices"
                 >
-                  <Monitor size={16} />
+                  <ActiveDeviceIcon size={16} />
                 </button>
                 {showDevices && (
-                  <ul className="device-dropdown">
-                    {deviceList.map((d) => (
-                      <li key={d.id}>
-                        <button
-                          type="button"
-                          className={d.id === currentDeviceId ? 'active' : ''}
-                          onClick={() => {
-                            if (onDeviceChange) onDeviceChange(d.id);
-                            setShowDevices(false);
-                          }}
-                        >
-                          {d.name}
-                        </button>
-                      </li>
-                    ))}
+                  <ul className="device-dropdown audio-device-dropdown">
+                    <li className="device-dropdown-header">Windows Audio Output</li>
+                    {deviceList.map((d) => {
+                      const isCur = !!(d.isDefault || d.id === currentDeviceId);
+                      const DevIcon = getAudioDeviceIcon(d.type);
+                      return (
+                        <li key={d.id}>
+                          <button
+                            type="button"
+                            className={isCur ? 'active' : ''}
+                            onClick={() => {
+                              if (onDeviceChange) onDeviceChange(d.id);
+                              setShowDevices(false);
+                            }}
+                          >
+                            <DevIcon size={13} className="device-item-icon" />
+                            <span className="device-item-name">{d.name}</span>
+                            {isCur && <Check size={12} className="device-item-check" />}
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
             )}
 
-            {/* Spotify In-App Volume Control */}
+            {/* Per-App WASAPI Volume Control */}
             <div
               className="volume-compact-wrap relative flex items-center"
               onMouseEnter={handleSpotifyEnter}
@@ -608,8 +634,7 @@ const NowPlaying = ({
                 className={`icon-mini-btn ${isMutedOrZero ? 'muted text-white/40' : ''}`}
                 onClick={toggleMute}
                 onWheel={handleWheelVolume}
-                title={isMutedOrZero ? "Unmute Spotify" : `Spotify Volume: ${localVolume}% (Scroll to adjust, click to mute)`}
-                aria-label={isMutedOrZero ? "Unmute Spotify" : "Mute Spotify"}
+                aria-label={isMutedOrZero ? `Unmute ${platformMeta.displayName}` : `Mute ${platformMeta.displayName}`}
               >
                 {isMutedOrZero ? (
                   <VolumeX size={16} />
@@ -628,7 +653,7 @@ const NowPlaying = ({
                 onKeyDown={handleVolumeKeyDown}
                 tabIndex={0}
                 role="slider"
-                aria-label="Spotify volume slider"
+                aria-label={`${platformMeta.displayName} volume slider`}
                 aria-valuenow={localVolume}
                 aria-valuemin="0"
                 aria-valuemax="100"
@@ -654,10 +679,11 @@ const NowPlaying = ({
         <div className="controls-row">
           <button
             type="button"
-            className={`btn-ctrl-sub ${shuffleState ? 'active' : ''}`}
-            aria-label="Shuffle"
-            onClick={() => onShuffle && onShuffle(!shuffleState)}
-            title={shuffleState ? "Disable Shuffle" : "Enable Shuffle"}
+            className={`btn-ctrl-sub ${canShuffle && shuffleState ? 'active' : ''}`}
+            disabled={!canShuffle}
+            style={!canShuffle ? { opacity: 0.32, cursor: 'not-allowed' } : undefined}
+            aria-label={!canShuffle ? `Shuffle not supported by ${platformMeta.displayName}` : (shuffleState ? 'Disable Shuffle' : 'Enable Shuffle')}
+            onClick={() => canShuffle && onShuffle && onShuffle(!shuffleState)}
           >
             <Shuffle size={17} />
           </button>
@@ -667,7 +693,6 @@ const NowPlaying = ({
             className="btn-ctrl-sub"
             aria-label="Previous track"
             onClick={() => onSkip && onSkip('previous')}
-            title="Previous track"
           >
             <SkipBack size={19} />
           </button>
@@ -677,7 +702,6 @@ const NowPlaying = ({
             className="btn-play-pause"
             aria-label={isPlaying ? 'Pause' : 'Play'}
             onClick={onPlayPause}
-            title={isPlaying ? 'Pause' : 'Play'}
           >
             {isPlaying ? (
               <Pause size={18} fill="#09090B" color="#09090B" />
@@ -691,19 +715,19 @@ const NowPlaying = ({
             className="btn-ctrl-sub"
             aria-label="Next track"
             onClick={() => onSkip && onSkip('next')}
-            title="Next track"
           >
             <SkipForward size={19} />
           </button>
           
           <button
             type="button"
-            className={`btn-ctrl-sub ${repeatState !== 'off' ? 'active' : ''}`}
-            aria-label={`Repeat: ${repeatState}`}
-            onClick={cycleRepeat}
-            title={`Repeat: ${repeatState}`}
+            className={`btn-ctrl-sub ${canRepeat && repeatState !== 'off' ? 'active' : ''}`}
+            disabled={!canRepeat}
+            style={!canRepeat ? { opacity: 0.32, cursor: 'not-allowed' } : undefined}
+            aria-label={!canRepeat ? `Repeat not supported by ${platformMeta.displayName}` : `Repeat: ${repeatState}`}
+            onClick={() => canRepeat && cycleRepeat()}
           >
-            {repeatState === 'track' ? <Repeat1 size={17} /> : <Repeat size={17} />}
+            {canRepeat && repeatState === 'track' ? <Repeat1 size={17} /> : <Repeat size={17} />}
           </button>
         </div>
 
@@ -768,7 +792,7 @@ const NowPlaying = ({
             type="button"
             className="time-lbl time-lbl-btn shrink-0 font-mono text-[11px] tabular-nums text-white/50 hover:text-white transition-colors cursor-pointer border-none bg-transparent p-0 w-9 text-right select-none"
             onClick={toggleRemaining}
-            title={showRemaining ? "Switch to total duration" : "Switch to remaining time"}
+            aria-label={showRemaining ? "Switch to total duration" : "Switch to remaining time"}
           >
             {showRemaining ? `-${formatTime(remaining)}` : formatTime(duration)}
           </button>

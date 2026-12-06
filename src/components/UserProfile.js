@@ -1,19 +1,14 @@
 import React from 'react';
+import { Radio } from 'lucide-react';
+import { getPlatformMeta } from '../utils/platforms';
 
-function UserProfile({ user, onLogout }) {
-  if (!user) return null;
-  const displayName = user.display_name || user.id || 'User';
-  const avatarUrl = user.images?.[0]?.url;
+function UserProfile({ platform, appName }) {
+  const meta = getPlatformMeta(platform, appName);
 
   return (
     <div className="user-profile">
-      {avatarUrl && (
-        <img src={avatarUrl} alt="" className="user-avatar" />
-      )}
-      <span className="user-name">{displayName}</span>
-      <button type="button" className="user-logout" onClick={onLogout} aria-label="Log out">
-        Log out
-      </button>
+      <Radio size={13} style={{ color: meta.color }} />
+      <span className="user-name">{appName || meta.shortName || 'SMTC Ready'}</span>
     </div>
   );
 }

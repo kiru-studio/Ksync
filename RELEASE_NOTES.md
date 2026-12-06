@@ -1,38 +1,32 @@
-## 🎵 ksync v2.5.4 — Interactive Edge Trigger Configurator, In-App Volume & Studio Polish
+## 🎵 ksync v2.6.0 — Multi-Platform Support, Zero-Auth Engine & CoreAudio Routing
 
-Welcome to the official **v2.5.4** release of **ksync** by [kiru studio](https://github.com/kiru-studio)!
+Welcome to the official **v2.6.0** release of **ksync** by [kiru studio](https://github.com/kiru-studio)!
 
 ---
 
-### 🌟 What's New & Fixed in v2.5.4
+### 🌟 What's New in v2.6.0
 
-#### 1. 🎯 Interactive Edge Trigger Area Configurator
-- **Live Cinematic Screen Simulation**: Real-time visual stage simulating monitor edges (Top, Left, Right) with live hotspot rendering, depth indicators, and trigger tag tracking.
-- **Geometry Presets**: Choose between calibrated profiles:
-  - *Full Screen Edge (100%)*
-  - *Center Focus (60%)* — protects browser tabs and top corner window controls
-  - *Compact Hotspot (35%)* — tight hotspot for power users
-  - *Dock Bounds Match* — geometric lock matching dock pixel footprint
-  - *Left/Right Corner Focus (35%)*
-  - *Manual Custom* — unconstrained width percentage and position offset tuning
-- **Hover Dwell Delay (Brush-By Shield)**: Built-in dwell filter (`Instant 0ms`, `Quick 100ms`, `Balanced 200ms`, `Deliberate 350ms`) requiring cursor to linger before revealing the dock, preventing accidental triggers when sweeping across the screen.
-- **Precision Reveal Depth**: Tune hotspot reveal distance from absolute 1px screen boundary up to 16px.
-- **Clean Bento Architecture**: Fully collapsible configurator card with balanced, simplified bento controls.
+#### 1. 🌐 Universal Multi-Platform Support (Zero-Auth Architecture)
+- **Play From Any App or Browser**: Native Windows SMTC session detection and classification across **Spotify**, **YouTube Music** (Desktop, Pear/YTMDesktop, Chrome/Edge PWA & Web), **Apple Music / iTunes**, **TIDAL**, **Deezer**, **SoundCloud**, **Amazon Music**, and local desktop players (**VLC**, **MusicBee**, **foobar2000**, **Plexamp**, **AIMP**, **Media Player**).
+- **Zero Spotify Web API & Zero OAuth**: Completely removed Spotify Web API, OAuth login, custom Client ID setup, and token management—eliminating 403/429 rate-limit errors and login friction forever.
+- **Flexible Platform Routing**: Configure **Auto-Switch**, **Pinned Platform**, and per-platform toggles in Settings, or switch active SMTC sessions on the fly.
 
-#### 2. 🔊 Dedicated Spotify In-App Volume Slider & Zero-Latency Sync
-- **Restored In-App Volume Slider**: Dedicated slider for direct Spotify volume control.
-- **Race Condition & Overlap Elimination**: Re-architected volume event handling with debouncing and optimistic local state to prevent overlapping events and ensure instant response.
+#### 2. 🔊 Windows CoreAudio Output Device Routing & WASAPI Audio Engine
+- **Live Output Device Switcher**: Enumerates active Windows CoreAudio playback endpoints (`IMMDeviceEnumerator`, `IPropertyStore`, `IPolicyConfig`) and lets you switch default PC audio output (**Speakers**, **Headphones**, **Bluetooth**, **HDMI**) directly from the dock Device Picker or **Settings → Platforms & Audio**.
+- **Per-App WASAPI Session Volume**: Adjusts active player volume directly through Windows CoreAudio/WASAPI with zero external API dependencies.
 
-#### 3. 🎨 Dynamic Theme Harmonization & Accent Sync
-- **Dock-Harmonized Settings Styling**: Settings window now shares the dock's backdrop blur, glassmorphism, and seamless titlebar aesthetics.
-- **100% Theme-Reactive Controls**: Replaced all hardcoded emerald green accents across Settings with dynamic CSS tokens (`var(--accent)`, `var(--accent-soft)`, `var(--accent-glow)`).
-- **Theme-Synced Wireframe Mocks**: Album art wireframes (Vinyl & Square), framing previews (Full Screen & Dynamic Island), and screen position wireframes (Left, Top, Right) now react dynamically in real-time to the current album artwork or user theme.
+#### 3. 📜 Public Catalog Queue, Session History & Persistent Local Favorites
+- **Smart Related Queue**: Merges chronological per-platform **Session History** with zero-auth **Deezer & iTunes** album tracklists and artist top tracks (`CatalogService`) across every supported platform.
+- **Persistent Local Favorites**: Save and manage liked tracks across any platform locally in `ksync-favorites.json` (`favoritesStore`), complete with a dedicated **Up Next / Favorites** tab switcher and live search in both the Top Dock Queue and Sidebar Drawer.
 
-#### 4. ✨ UI Layout Polish
-- **Balanced Font Weight Grid**: Font weight options aligned into a clean 3x2 grid.
-- **Docked Font Upload**: The custom font upload button is now docked directly alongside the font family selector bar.
-- **Contextual Framing Options**: Dynamic Island shape selector (Square vs Rectangle) is displayed conditionally only when Floating Dynamic Island framing is active.
-- **Responsive Artwork Sizing**: Album art size slider with responsive scaling and presentation previews.
+#### 4. 🎛️ Dynamic SMTC Shuffle & Repeat + Multi-Platform Discord Rich Presence
+- **Capability-Aware SMTC Controls**: Reads native `canShuffle`, `canRepeat`, `shuffleState`, and `repeatState` directly from Windows SMTC sessions so Shuffle & Repeat work natively whenever supported by the active player.
+- **Platform-Aware Discord RPC**: Resolves high-resolution public catalog artwork and release links (`CatalogService`) for Discord Rich Presence across all platforms.
+
+#### 5. ✨ Dock, Sidebar & Settings UI Polish
+- **Cleaner Dock Surface**: Removed native browser hover tooltip banners across dock controls, removed redundant platform pill dots and queue close crosses, and restored clean title/artist framing.
+- **Aligned Sidebar Circular Visualizer**: Properly centered the reactive `CircularAudioVisualizer` around the vinyl album disc in Left/Right Sidebar modes.
+- **Refreshed Settings → Platforms & Audio**: Replaced legacy account login and API setup cards with live Windows Audio Output Routing and the Zero-API Dual-Core Engine overview (**Windows SMTC + WASAPI Kernel** and **Deezer / iTunes / LRCLIB Public Engines**).
 
 ---
 
@@ -40,8 +34,7 @@ Welcome to the official **v2.5.4** release of **ksync** by [kiru studio](https:/
 
 | File | Type | Description |
 | :--- | :--- | :--- |
-| [**`ksync-Setup-2.5.4.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.5.4/ksync-Setup-2.5.4.exe) | **Windows Installer** | Recommended NSIS installer with automatic Start Menu shortcuts and background update checking. |
-| [**`ksync-2.5.4.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.5.4/ksync-2.5.4.exe) | **Portable Standalone** | Self-contained executable. No installation required—just download and double-click to run. |
+| [**`ksync-Setup-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-Setup-2.6.0.exe) | **Windows Installer** | Recommended NSIS installer with automatic Start Menu shortcuts and background update checking. |
+| [**`ksync-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-2.6.0.exe) | **Portable Standalone** | Self-contained executable. No installation required—just download and double-click to run. |
 
 > **Windows SmartScreen Note**: As an independent open-source project without a costly enterprise EV code-signing certificate, Windows SmartScreen may show an alert on first launch. Click *"More info"* → *"Run anyway"* to run the app safely.
-

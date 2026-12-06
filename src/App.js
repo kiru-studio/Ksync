@@ -3,31 +3,26 @@ import NowPlaying from './components/NowPlaying';
 import LyricsPanel from './components/LyricsPanel';
 import QueuePanel from './components/QueuePanel';
 import SidebarDock from './components/SidebarDock';
-import LoginScreen from './components/LoginScreen';
-import UserProfile from './components/UserProfile';
-import SpotifyService from './services/SpotifyService';
+import MediaService from './services/SpotifyService';
 import { extractVibrantColor, hexToRgb } from './utils/colorExtractor';
 import { Play, Pause, Maximize2 } from 'lucide-react';
 import MarqueeText from './components/MarqueeText';
 import SquareDynamicIsland from './components/SquareDynamicIsland';
 import ErrorBoundary from './components/ErrorBoundary';
 import { useSettings } from './context/SettingsContext';
+import { getPlatformSearchUrl } from './utils/platforms';
 
 function App() {
   const { settings, setDockHeight, setSidebarWidth, updateSettings } = useSettings();
   const [isVisible, setIsVisible] = useState(true);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [dockDimensions, setDockDimensions] = useState(() => {
     const initialH = typeof window !== 'undefined' && window.innerHeight > 150
       ? window.innerHeight
       : (typeof window !== 'undefined' ? Math.min(Math.max(Math.round(window.screen.height * 0.172), 185), 280) : 190);
     return { width: (typeof window !== 'undefined' && window.innerWidth) || 1920, height: initialH, mode: 'top' };
   });
-  const [authError, setAuthError] = useState(null);
-  const [user, setUser] = useState(null);
   const [currentTrack, setCurrentTrack] = useState(null);
-  const [apiError, setApiError] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -241,13 +236,16 @@ function App() {
           positionMs: Math.round(progress * 1000),
           isPlaying: !!isPlaying,
           trackId: currentTrack.id,
+          platform: currentTrack.platform,
+          appName: currentTrack.appName,
         });
       } else {
         window.electronAPI.updateDiscordRPC(null);
       }
     }
   }, [currentTrack?.title, currentTrack?.artist, currentTrack?.albumArt, isPlaying, Math.round(progress / 4)]);
-  const [queue, setQueue] = useState([]);
+  const [queue, setQueue] = useState({ items: [], source: 'Queue' });
+  const [favorites, setFavorites] = useState([]);
   const [devices, setDevices] = useState([]);
   const [shuffleState, setShuffleState] = useState(false);
   const [repeatState, setRepeatState] = useState('off');
@@ -256,6 +254,11 @@ function App() {
   const [currentLyricIndex, setCurrentLyricIndex] = useState(0);
   const [lyricsOffsetMs, setLyricsOffsetMs] = useState(0);
   const [playbackBackend, setPlaybackBackend] = useState('smtc');
+
+  const volumeRef = useRef(volume);
+  useEffect(() => {
+    volumeRef.current = volume;
+  }, [volume]);
 
   const tickRef = useRef(null);
   const lastTrackIdRef = useRef(null);
@@ -286,20 +289,28 @@ function App() {
   const [activeDividerIdx, setActiveDividerIdx] = useState(null);
   const [liveRatios, setLiveRatios] = useState(null);
 
-  const handleLogin = async () => {
+  const handleToggleFavorite = useCallback(async (trackPayload, shouldSave) => {
+    if (!trackPayload || !trackPayload.title) return null;
     try {
-      setAuthError(null);
-      await SpotifyService.authenticate();
-      setIsAuthenticated(true);
-      const profile = await SpotifyService.getCurrentUser();
-      setUser(profile || null);
-      updatePlayerState();
-      updateQueue(true);
-    } catch (error) {
-      setAuthError(error.message || 'Login failed. Check your Spotify Client ID in config.');
-      console.error('Login error:', error);
+      const res = await MediaService.toggleFavorite({
+        title: trackPayload.title,
+        artist: trackPayload.artist,
+        album: trackPayload.album,
+        albumArt: trackPayload.albumArt || trackPayload.artBase64,
+        duration_ms: trackPayload.duration_ms || trackPayload.durationMs || (trackPayload.duration ? Math.round(trackPayload.duration * 1000) : 0),
+        platform: trackPayload.platform || currentTrack?.platform || 'local',
+        appName: trackPayload.appName || currentTrack?.appName || '',
+        sourceUrl: trackPayload.sourceUrl || null,
+      }, shouldSave);
+      if (res && Array.isArray(res.favorites)) {
+        setFavorites(res.favorites);
+      }
+      return res;
+    } catch (err) {
+      console.warn('[App] Toggle favorite error:', err);
+      return null;
     }
-  };
+  }, [currentTrack?.platform, currentTrack?.appName]);
 
   // Sample vibrant accent color from current album artwork & sync dynamic lyrics
   useEffect(() => {
@@ -372,11 +383,15 @@ function App() {
 
   useEffect(() => {
     document.title = 'ksync';
-    // Listen for dock visibility changes from Electron
+    const cleanups = [];
+
     if (window.electronAPI) {
-      window.electronAPI.onDockVisibilityChange((visible) => {
-        setIsVisible(visible);
-      });
+      if (window.electronAPI.onDockVisibilityChange) {
+        const u = window.electronAPI.onDockVisibilityChange((visible) => {
+          setIsVisible(visible);
+        });
+        if (typeof u === 'function') cleanups.push(u);
+      }
       if (window.electronAPI.getDockVisibility) {
         window.electronAPI.getDockVisibility().then((visible) => {
           setIsVisible(visible);
@@ -390,28 +405,31 @@ function App() {
       }
 
       if (window.electronAPI.onSettingsWindowState) {
-        window.electronAPI.onSettingsWindowState((state) => {
+        const u = window.electronAPI.onSettingsWindowState((state) => {
           setIsSettingsOpen(!!state?.isOpen);
         });
+        if (typeof u === 'function') cleanups.push(u);
       }
 
       if (window.electronAPI.getPlaybackBackend) {
         window.electronAPI.getPlaybackBackend().then((b) => setPlaybackBackend(b || 'smtc'));
       }
-      
-      // Listen for dock dimensions from Electron
-      window.electronAPI.onDockDimensions((dimensions) => {
-        if (dimensions && dimensions.height) {
-          setDockDimensions(dimensions);
-          document.documentElement.style.setProperty('--dock-height', `${dimensions.height}px`);
-        }
-      });
+
+      if (window.electronAPI.onDockDimensions) {
+        const u = window.electronAPI.onDockDimensions((dimensions) => {
+          if (dimensions && dimensions.height) {
+            setDockDimensions(dimensions);
+            document.documentElement.style.setProperty('--dock-height', `${dimensions.height}px`);
+          }
+        });
+        if (typeof u === 'function') cleanups.push(u);
+      }
     }
 
-    SpotifyService.init();
+    MediaService.init();
 
     // Query and subscribe to dynamic Windows Master System Volume
-    if (window.electronAPI && window.electronAPI.getSystemVolume) {
+    if (window.electronAPI?.getSystemVolume) {
       window.electronAPI.getSystemVolume().then((res) => {
         if (res && typeof res.volume === 'number') {
           updateSystemVolumeState(res.volume, res.isMuted);
@@ -419,116 +437,58 @@ function App() {
       }).catch(() => {});
     }
 
-    if (window.electronAPI && window.electronAPI.onSystemVolumeChanged) {
-      window.electronAPI.onSystemVolumeChanged((data) => {
+    if (window.electronAPI?.onSystemVolumeChanged) {
+      const u = window.electronAPI.onSystemVolumeChanged((data) => {
         if (data && typeof data.volume === 'number') {
           updateSystemVolumeState(data.volume, data.isMuted);
         }
       });
+      if (typeof u === 'function') cleanups.push(u);
     }
 
-    // Query and subscribe to dynamic Spotify process volume
-    if (window.electronAPI && window.electronAPI.getSpotifyVolume) {
-      window.electronAPI.getSpotifyVolume().then((res) => {
-        if (res && typeof res.volume === 'number') {
-          updateSpotifyVolumeState(res.volume);
-        }
-      }).catch(() => {});
-    }
+    // Query and subscribe to active app WASAPI volume
+    MediaService.getAppVolume().then((res) => {
+      if (res && typeof res.volume === 'number') {
+        updateSpotifyVolumeState(res.volume);
+      }
+    }).catch(() => {});
 
-    if (window.electronAPI && window.electronAPI.onSpotifyVolumeChanged) {
-      window.electronAPI.onSpotifyVolumeChanged((data) => {
+    cleanups.push(
+      MediaService.onAppVolumeChanged((data) => {
         if (data && typeof data.volume === 'number') {
           updateSpotifyVolumeState(data.volume);
         }
-      });
-    }
+      })
+    );
 
-    const checkAuth = async () => {
-      try {
-        const hasTokens = window.electronAPI ? await window.electronAPI.spotifyHasTokens() : false;
-        setIsAuthenticated(!!hasTokens);
-        if (hasTokens) {
-          const profile = await SpotifyService.getCurrentUser();
-          setUser(profile || null);
-          updateSpotifyData();
+    // Query and subscribe to Windows CoreAudio output devices
+    MediaService.getAudioDevices().then((list) => {
+      if (Array.isArray(list)) setDevices(list);
+    }).catch(() => {});
+
+    cleanups.push(
+      MediaService.onAudioDevicesChanged((list) => {
+        if (Array.isArray(list)) setDevices(list);
+      })
+    );
+
+    // Query and subscribe to persistent Local Favorites
+    MediaService.getFavorites().then((list) => {
+      if (Array.isArray(list)) setFavorites(list);
+    }).catch(() => {});
+
+    cleanups.push(
+      MediaService.onFavoritesChanged((data) => {
+        if (Array.isArray(data?.favorites)) {
+          setFavorites(data.favorites);
         }
-      } catch (error) {
-        console.error('Auth check error:', error);
-        setAuthError('Failed to verify authentication');
-      }
-    };
-    checkAuth();
+      })
+    );
 
     // Immediate push updates for SMTC
-    SpotifyService.onStateChange(() => {
+    MediaService.onStateChange(() => {
       updatePlayerState();
     });
-
-    const updateSpotifyData = (force = false) => {
-      updatePlayerState();
-      updateQueue(force);
-      updateDevices();
-    };
-
-    try {
-      SpotifyService.onLoginDone(async () => {
-        setIsAuthenticated(true);
-        const profile = await SpotifyService.getCurrentUser();
-        setUser(profile || null);
-        updateSpotifyData(true);
-      });
-      SpotifyService.onLogoutDone(() => {
-        setIsAuthenticated(false);
-        setUser(null);
-      });
-    } catch (_) {}
-
-    // Event listeners for mouse enter/leave
-    const handleMouseEnter = () => {
-      isDockHoveredRef.current = true;
-      if (window.electronAPI) {
-        window.electronAPI.onMouseEnter();
-      }
-    };
-
-    const handleMouseLeave = () => {
-      isDockHoveredRef.current = false;
-      if (window.electronAPI) {
-        window.electronAPI.onMouseLeave();
-      }
-    };
-
-    const handleWheel = (e) => {
-      // Do not auto-hide the dock if user is scrolling queue, lyrics or settings
-      if (
-        e.target &&
-        e.target.closest &&
-        (e.target.closest('.queue-panel-compact') ||
-          e.target.closest('.lyrics-panel-compact') ||
-          e.target.closest('.settings-drawer'))
-      ) {
-        return;
-      }
-
-      // Mouse wheel volume adjustment
-      if (settings.behavior?.mouseWheelVolume !== false) {
-        const step = e.deltaY < 0 ? 3 : -3;
-        setVolume((prev) => {
-          const nextVol = Math.min(Math.max(prev + step, 0), 100);
-          handleVolumeChange(nextVol);
-          return nextVol;
-        });
-      }
-
-      if (e.deltaY > 20 && window.electronAPI && window.electronAPI.scrollHide && !settings.position?.pinned) {
-        window.electronAPI.scrollHide();
-      }
-    };
-
-    document.addEventListener('mouseenter', handleMouseEnter);
-    document.addEventListener('mouseleave', handleMouseLeave);
-    window.addEventListener('wheel', handleWheel, { passive: true });
 
     // Adaptive polling strategy
     const startPolling = () => {
@@ -555,7 +515,6 @@ function App() {
     startPolling();
 
     const handleOnline = () => {
-      setApiError(null);
       updatePlayerState();
     };
     window.addEventListener('online', handleOnline);
@@ -565,6 +524,57 @@ function App() {
       if (queuePollIntervalRef.current) clearTimeout(queuePollIntervalRef.current);
       if (devicesPollIntervalRef.current) clearTimeout(devicesPollIntervalRef.current);
       window.removeEventListener('online', handleOnline);
+      for (const fn of cleanups) {
+        try { fn(); } catch (_) {}
+      }
+    };
+  }, []);
+
+  // Mouse hover & wheel dock interactions
+  useEffect(() => {
+    const handleMouseEnter = () => {
+      isDockHoveredRef.current = true;
+      if (window.electronAPI?.onMouseEnter) {
+        window.electronAPI.onMouseEnter();
+      }
+    };
+
+    const handleMouseLeave = () => {
+      isDockHoveredRef.current = false;
+      if (window.electronAPI?.onMouseLeave) {
+        window.electronAPI.onMouseLeave();
+      }
+    };
+
+    const handleWheel = (e) => {
+      // Do not auto-hide the dock if user is scrolling queue, lyrics or settings
+      if (
+        e.target &&
+        e.target.closest &&
+        (e.target.closest('.queue-panel-compact') ||
+          e.target.closest('.lyrics-panel-compact') ||
+          e.target.closest('.settings-drawer'))
+      ) {
+        return;
+      }
+
+      // Mouse wheel volume adjustment
+      if (settings.behavior?.mouseWheelVolume !== false) {
+        const step = e.deltaY < 0 ? 3 : -3;
+        const nextVol = Math.min(Math.max((volumeRef.current ?? 50) + step, 0), 100);
+        handleVolumeChange(nextVol);
+      }
+
+      if (e.deltaY > 20 && window.electronAPI && window.electronAPI.scrollHide && !settings.position?.pinned) {
+        window.electronAPI.scrollHide();
+      }
+    };
+
+    document.addEventListener('mouseenter', handleMouseEnter);
+    document.addEventListener('mouseleave', handleMouseLeave);
+    window.addEventListener('wheel', handleWheel, { passive: true });
+
+    return () => {
       window.removeEventListener('wheel', handleWheel);
       document.removeEventListener('mouseenter', handleMouseEnter);
       document.removeEventListener('mouseleave', handleMouseLeave);
@@ -574,32 +584,15 @@ function App() {
   // Player state updater
   const updatePlayerState = async () => {
     let trackData = null;
-    const maxRetries = 3;
-    const backoffMs = [2000, 4000, 8000];
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        trackData = await SpotifyService.getCurrentTrack();
-        setApiError(null);
-        break;
-      } catch (err) {
-        if (err.message === 'Not authenticated') {
-          setIsAuthenticated(false);
-          setApiError(null);
-          return;
-        }
-        if (attempt === maxRetries) {
-          console.error('[App] Failed to get track after retries:', err.message);
-          setApiError(err.message || 'Connection error');
-        } else {
-          await new Promise((r) => setTimeout(r, backoffMs[attempt]));
-        }
-      }
+    try {
+      trackData = await MediaService.getCurrentTrack();
+    } catch (err) {
+      console.error('[App] Failed to get SMTC state:', err?.message || err);
     }
-    
+
     const isValidTrack = trackData && trackData.title && trackData.type !== 'noSession';
 
     if (isValidTrack) {
-      setAuthError(null);
       setCurrentTrack(trackData);
       lastValidTrackRef.current = trackData;
       nullResponseTimeRef.current = null;
@@ -628,11 +621,11 @@ function App() {
         nullResponseTimeRef.current = now;
       }
       const timeSinceNull = now - nullResponseTimeRef.current;
-      
+
       if (lastValidTrackRef.current && timeSinceNull < NULL_GRACE_PERIOD_MS) {
         return;
       }
-      
+
       if (!lastValidTrackRef.current || timeSinceNull >= NULL_GRACE_PERIOD_MS) {
         setCurrentTrack(null);
         setIsPlaying(false);
@@ -642,7 +635,7 @@ function App() {
       }
     }
 
-    // Smooth lyrics logic
+    // Smooth lyrics & queue refresh on track transition
     const newTrackId = trackData?.id || trackData?.trackId || trackData?.track?.id || (trackData?.title ? `${trackData.title}-${trackData.artist}` : null);
     if (newTrackId && newTrackId !== lastTrackIdRef.current) {
       const isFirstLoad = lastTrackIdRef.current === null;
@@ -651,6 +644,8 @@ function App() {
       setLyricsProvider(null);
       setCurrentLyricIndex(0);
       setLyricsOffsetMs(0);
+
+      updateQueue(true);
 
       // Trigger Dynamic Island "Peek-on-Track-Change" when dock is auto-hidden
       if (!isFirstLoad && window.electronAPI && window.electronAPI.triggerTrackPeek && trackData?.title) {
@@ -661,10 +656,12 @@ function App() {
           albumArt: trackData.albumArt,
           isPlaying: !!trackData.isPlaying,
           durationMs: trackData.durationMs,
+          platform: trackData.platform,
+          appName: trackData.appName,
         });
       }
 
-      SpotifyService.getLyrics(newTrackId, trackData).then((res) => {
+      MediaService.getLyrics(newTrackId, trackData).then((res) => {
         if (res && res.lines && res.lines.length) {
           setLyrics(res.lines);
           setLyricsProvider(res.provider);
@@ -683,30 +680,31 @@ function App() {
 
     try {
       const activeTrack = lastValidTrackRef.current || currentTrack;
-      const queueData = await SpotifyService.getQueue(activeTrack);
-      if (queueData && queueData.items && queueData.items.length) {
+      const queueData = await MediaService.getQueue(activeTrack);
+      if (queueData && Array.isArray(queueData.items)) {
         const raw = queueData.items;
         const seen = new Set();
         const unique = raw.filter((t) => {
-          const id = t.id || t.uri;
+          const id = t.id || t.uri || `${(t.title || '').toLowerCase()}:::${(t.artist || '').toLowerCase()}`;
           if (!id || seen.has(id)) return false;
           seen.add(id);
           return true;
         });
-        const limitedQueue = { ...queueData, items: unique.slice(0, 30) };
-        setQueue(limitedQueue);
+        if (unique.length > 0 || !activeTrack) {
+          setQueue({ ...queueData, items: unique.slice(0, 30) });
+        }
       }
     } catch (_) {}
   };
 
-  const updateDevices = async () => {
+  const updateDevices = async (force = false) => {
     const now = Date.now();
-    if (now - lastDevicesFetchRef.current < 12000) return;
+    if (!force && now - lastDevicesFetchRef.current < 12000) return;
     lastDevicesFetchRef.current = now;
 
     try {
-      const deviceList = await SpotifyService.getDevices();
-      if (deviceList && deviceList.length) setDevices(deviceList);
+      const deviceList = await MediaService.getAudioDevices();
+      if (Array.isArray(deviceList)) setDevices(deviceList);
     } catch (_) {}
   };
 
@@ -756,9 +754,9 @@ function App() {
   const handlePlayPause = async () => {
     try {
       if (isPlaying) {
-        await SpotifyService.pause();
+        await MediaService.pause();
       } else {
-        await SpotifyService.play();
+        await MediaService.play();
       }
       setIsPlaying(!isPlaying);
     } catch (error) {
@@ -769,9 +767,9 @@ function App() {
   const handleSkip = async (direction) => {
     try {
       if (direction === 'next') {
-        await SpotifyService.skipNext();
+        await MediaService.skipNext();
       } else {
-        await SpotifyService.skipPrevious();
+        await MediaService.skipPrevious();
       }
     } catch (error) {
       console.error('Error skipping track:', error);
@@ -785,7 +783,7 @@ function App() {
       try { localStorage.setItem('ksync_last_volume', String(newVolume)); } catch (_) {}
     }
     try {
-      await SpotifyService.setVolume(newVolume);
+      await MediaService.setVolume(newVolume);
     } catch (error) {
       console.error('Error changing volume:', error);
     }
@@ -819,95 +817,72 @@ function App() {
 
   const handleProgressChange = async (newProgress) => {
     try {
-      await SpotifyService.seek(newProgress);
+      await MediaService.seek(newProgress);
       setProgress(newProgress);
     } catch (error) {
       console.error('Error seeking:', error);
     }
   };
 
-  const handleLogout = () => {
-    SpotifyService.logout();
-    setIsAuthenticated(false);
-    setUser(null);
-  };
-
   const handleShuffle = async (state) => {
+    if (!currentTrack?.canShuffle) return;
     try {
-      await SpotifyService.setShuffle(state);
-      setShuffleState(state);
+      const res = await MediaService.setShuffle(state);
+      if (!res?.unsupported) {
+        setShuffleState(!!state);
+      }
     } catch (err) {
       console.error('Error setting shuffle:', err);
     }
   };
 
   const handleRepeat = async (state) => {
+    if (!currentTrack?.canRepeat) return;
     try {
-      await SpotifyService.setRepeat(state);
-      setRepeatState(state);
+      const res = await MediaService.setRepeat(state);
+      if (!res?.unsupported) {
+        setRepeatState(state);
+      }
     } catch (err) {
       console.error('Error setting repeat:', err);
     }
   };
 
   const handleDeviceChange = async (deviceId) => {
+    if (!deviceId) return;
     try {
-      if (deviceId) {
-        await SpotifyService.transferPlayback([deviceId], isPlaying);
-        await updateDevices();
-        await updatePlayerState();
+      const res = await MediaService.setAudioDevice(deviceId);
+      if (res && Array.isArray(res.devices)) {
+        setDevices(res.devices);
+      } else {
+        await updateDevices(true);
       }
     } catch (err) {
-      console.error('Error switching device:', err);
+      console.error('Error switching audio output device:', err);
     }
   };
 
-  const handlePlayQueueTrack = async (uri, queueOffset, track, queueContextUri = null) => {
-    let webApiSuccess = false;
-    const activeContext = queueContextUri || queue?.contextUri || currentTrack?.contextUri || null;
-    try {
-      const hasTokens = window.electronAPI ? await window.electronAPI.spotifyHasTokens() : false;
-      if (hasTokens && uri) {
-        // Pass uri and active context so playlist playback continues seamlessly!
-        const res = await SpotifyService.playTrack({ uri, contextUri: activeContext });
-        if (res && res.ok) {
-          webApiSuccess = true;
-          return;
-        }
+  const handlePlayQueueTrack = async (uri, queueOffset, track) => {
+    if (queueOffset === 0) {
+      if (window.electronAPI && window.electronAPI.smtcSeek) {
+        await window.electronAPI.smtcSeek(0);
       }
-    } catch (err) {
-      console.warn('[App] Web API playTrack failed:', err);
+      await MediaService.play();
+      return;
     }
 
-    if (!webApiSuccess) {
-      if (queueOffset === 0) {
-        if (window.electronAPI && window.electronAPI.smtcSeek) {
-          await window.electronAPI.smtcSeek(0);
-        }
-        await SpotifyService.play();
-      } else if (typeof queueOffset === 'number' && queueOffset > 0) {
-        if (window.electronAPI && window.electronAPI.smtcSkipN) {
-          await window.electronAPI.smtcSkipN(queueOffset);
-        } else {
-          for (let i = 0; i < queueOffset; i++) {
-            await SpotifyService.skipNext();
-            if (i < queueOffset - 1) await new Promise((r) => setTimeout(r, 280));
-          }
-        }
-        setTimeout(() => SpotifyService.play(), 200);
-      } else if (typeof queueOffset === 'number' && queueOffset < 0) {
-        const absOffset = Math.abs(queueOffset);
-        if (window.electronAPI && window.electronAPI.smtcSkipPrevN) {
-          await window.electronAPI.smtcSkipPrevN(absOffset);
-        } else {
-          for (let i = 0; i < absOffset; i++) {
-            await SpotifyService.skipPrevious();
-            if (i < absOffset - 1) await new Promise((r) => setTimeout(r, 280));
-          }
-        }
-        setTimeout(() => SpotifyService.play(), 200);
-      } else {
-        await SpotifyService.play();
+    const activePlatform = (currentTrack?.platform || track?.platform || 'spotify').toLowerCase();
+    if (window.electronAPI?.openExternalUrl) {
+      if ((activePlatform === 'local' || activePlatform === 'browser') && track?.sourceUrl) {
+        window.electronAPI.openExternalUrl(track.sourceUrl);
+        return;
+      }
+      if (track?.title) {
+        window.electronAPI.openExternalUrl(getPlatformSearchUrl(activePlatform, track.title, track.artist));
+        return;
+      }
+      if (track?.sourceUrl) {
+        window.electronAPI.openExternalUrl(track.sourceUrl);
       }
     }
   };
@@ -1153,6 +1128,8 @@ function App() {
     }
   };
 
+  const currentDeviceId = devices.find((d) => d.isDefault)?.id || null;
+
   const renderPanelComponent = (panelId, index) => {
     const ratio = effectiveRatios[index] != null ? effectiveRatios[index] : (100 / activePanels.length);
     const isTop = mode === 'top';
@@ -1203,7 +1180,9 @@ function App() {
                 shuffleState={shuffleState}
                 repeatState={repeatState}
                 devices={devices}
-                currentDeviceId={currentTrack?.device?.id}
+                currentDeviceId={currentDeviceId}
+                favorites={favorites}
+                onToggleFavorite={handleToggleFavorite}
                 onPlayPause={handlePlayPause}
                 onSkip={handleSkip}
                 onVolumeChange={handleVolumeChange}
@@ -1245,13 +1224,11 @@ function App() {
             <ErrorBoundary name="QueuePanel" fallbackTitle="Queue failed to load">
               <QueuePanel
                 queue={queue}
+                favorites={favorites}
                 currentTrack={currentTrack}
                 isPlaying={isPlaying}
                 onPlayTrack={handlePlayQueueTrack}
-                isAuthenticated={isAuthenticated}
-                user={user}
-                onLogin={handleLogin}
-                onLogout={handleLogout}
+                onToggleFavorite={handleToggleFavorite}
               />
             </ErrorBoundary>
           </div>
@@ -1279,14 +1256,14 @@ function App() {
             className="capsule-title"
             speed={28}
           />
-          <span className="capsule-artist">{currentTrack?.artist || 'Spotify'}</span>
+          <span className="capsule-artist">{currentTrack?.artist || currentTrack?.appName || 'ksync'}</span>
         </div>
         <div className="capsule-controls">
           <button
             type="button"
             className="capsule-btn-play"
             onClick={handlePlayPause}
-            title={isPlaying ? 'Pause' : 'Play'}
+            aria-label={isPlaying ? 'Pause' : 'Play'}
           >
             {isPlaying ? (
               <Pause size={13} fill="#09090b" color="#09090b" />
@@ -1298,7 +1275,7 @@ function App() {
             type="button"
             className="capsule-btn-expand"
             onClick={() => window.electronAPI && window.electronAPI.toggleCompactMode && window.electronAPI.toggleCompactMode()}
-            title="Expand to Full Dock (Ctrl+Shift+M)"
+            aria-label="Expand to Full Dock"
           >
             <Maximize2 size={13} />
           </button>
@@ -1355,14 +1332,13 @@ function App() {
             shuffleState={shuffleState}
             repeatState={repeatState}
             devices={devices}
-            currentDeviceId={currentTrack?.device?.id}
+            currentDeviceId={currentDeviceId}
             lyrics={lyrics}
             currentLyricIndex={currentLyricIndex}
             lyricsProvider={lyricsProvider}
             lyricsOffsetMs={lyricsOffsetMs}
             queue={queue}
-            isAuthenticated={isAuthenticated}
-            user={user}
+            favorites={favorites}
             settings={settings}
             onPlayPause={handlePlayPause}
             onSkip={handleSkip}
@@ -1377,8 +1353,7 @@ function App() {
             onDeviceChange={handleDeviceChange}
             onSeek={handleProgressChange}
             onPlayTrack={handlePlayQueueTrack}
-            onLogin={handleLogin}
-            onLogout={handleLogout}
+            onToggleFavorite={handleToggleFavorite}
             onHideDock={() => {
               if (typeof window !== 'undefined' && window.electronAPI?.scrollHide) {
                 window.electronAPI.scrollHide();
@@ -1426,7 +1401,6 @@ function App() {
                   className={`panel-divider ${activeDividerIdx === index ? 'is-resizing' : ''}`}
                   onMouseDown={(e) => handleDividerMouseDown(e, index)}
                   onDoubleClick={handleDividerDoubleClick}
-                  title="Drag to adjust section ratio (Double-click to reset)"
                   aria-label={`Adjust size between section ${index + 1} and ${index + 2}`}
                   role="separator"
                 />
@@ -1442,7 +1416,6 @@ function App() {
           className="dock-resize-handle"
           onMouseDown={handleResizeMouseDown}
           onDoubleClick={handleResizeDoubleClick}
-          title="Drag down or up to resize dock height (Double-click to reset)"
         >
           <span className="resize-handle-bar" />
         </div>
@@ -1454,7 +1427,6 @@ function App() {
           className="dock-resize-handle sidebar-resize-handle handle-right"
           onMouseDown={(e) => handleSidebarResizeMouseDown(e, 'left')}
           onDoubleClick={handleSidebarResizeDoubleClick}
-          title="Drag left or right to resize sidebar width (Double-click to reset)"
         >
           <span className="resize-handle-bar vertical" />
         </div>
@@ -1466,7 +1438,6 @@ function App() {
           className="dock-resize-handle sidebar-resize-handle handle-left"
           onMouseDown={(e) => handleSidebarResizeMouseDown(e, 'right')}
           onDoubleClick={handleSidebarResizeDoubleClick}
-          title="Drag left or right to resize sidebar width (Double-click to reset)"
         >
           <span className="resize-handle-bar vertical" />
         </div>

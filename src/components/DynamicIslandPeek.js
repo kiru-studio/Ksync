@@ -81,7 +81,6 @@ export default function DynamicIslandPeek() {
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
       onClick={handleClick}
-      title="Click to open full Ksync dock"
     >
       <div className="peek-capsule-island">
         {/* Album Art */}
@@ -105,7 +104,7 @@ export default function DynamicIslandPeek() {
             speed={26}
           />
           <span className="peek-artist-text">
-            {track.artist || 'Spotify'}
+            {track.artist || track.appName || 'ksync'}
           </span>
         </div>
 

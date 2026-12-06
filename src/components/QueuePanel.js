@@ -1,6 +1,8 @@
-import React, { useRef, useEffect, useState } from 'react';
-import { ListMusic, Play, LogIn } from 'lucide-react';
+import React, { useRef, useEffect, useState, useMemo } from 'react';
+import { ListMusic, Play, Heart, Search, X } from 'lucide-react';
 import MarqueeText from './MarqueeText';
+import MediaService from '../services/SpotifyService';
+import { getPlatformMeta } from '../utils/platforms';
 
 function formatDuration(msOrSec) {
   if (!msOrSec) return '';
@@ -15,7 +17,7 @@ function formatHeaderTitle(rawSource) {
   const isPlaylist = /^playlist:\s*/i.test(rawSource);
   const isAlbum = /^album:\s*/i.test(rawSource);
   const clean = rawSource.replace(/^(playlist:\s*|album:\s*)/i, '').trim();
-  
+
   if (isPlaylist) return `Playlist · ${clean}`;
   if (isAlbum) return `Album · ${clean}`;
   return clean || 'Up Next';
@@ -42,19 +44,15 @@ function cleanStringForMatch(str) {
 
 function isTrackMatch(track, currentTrack) {
   if (!track || !currentTrack) return false;
-  // 1. Direct ID match if both have valid Spotify IDs
-  if (track.id && currentTrack.id && !track.id.startsWith('smtc-') && !currentTrack.id.startsWith('smtc-')) {
+  if (track.id && currentTrack.id && !String(track.id).startsWith('smtc-') && !String(currentTrack.id).startsWith('smtc-')) {
     if (track.id === currentTrack.id) return true;
   }
-  // 2. Direct URI match
   if (track.uri && currentTrack.uri && track.uri === currentTrack.uri) return true;
 
-  // 3. Clean title match
   const tTitle = cleanStringForMatch(track.title || track.name);
   const cTitle = cleanStringForMatch(currentTrack.title || currentTrack.name);
   if (!tTitle || !cTitle || tTitle !== cTitle) return false;
 
-  // 4. Verify artists if both exist
   const tArtist = cleanStringForMatch(track.artist || (track.artists ? track.artists.map((a) => a.name).join(' ') : ''));
   const cArtist = cleanStringForMatch(currentTrack.artist);
   if (tArtist && cArtist) {
@@ -66,40 +64,69 @@ function isTrackMatch(track, currentTrack) {
 
 const QueuePanel = ({
   queue,
+  favorites = [],
   currentTrack,
   isPlaying = false,
   onPlayTrack,
-  isAuthenticated,
-  user,
-  onLogin,
-  onLogout,
+  onToggleFavorite,
 }) => {
+  const [panelMode, setPanelMode] = useState('queue'); // 'queue' | 'favorites'
+  const [favQuery, setFavQuery] = useState('');
+
   const items = Array.isArray(queue?.items) ? queue.items : (Array.isArray(queue) ? queue : []);
   const meta = queue && !Array.isArray(queue) ? queue : {};
   const rawSource = meta.source || (items.length > 0 ? 'Up Next' : 'Queue');
   const headerTitle = formatHeaderTitle(rawSource);
+  const activePlatform = (currentTrack?.platform || 'spotify').toLowerCase();
+  const platformMeta = getPlatformMeta(activePlatform, currentTrack?.appName);
 
-  // Display all tracks in the scrollable queue area
-  const displayItems = items;
+  const favList = Array.isArray(favorites) ? favorites : [];
+  const filteredFavorites = useMemo(() => {
+    const q = favQuery.trim().toLowerCase();
+    if (!q) return favList;
+    return favList.filter((f) => {
+      const t = (f.title || '').toLowerCase();
+      const a = (f.artist || '').toLowerCase();
+      const al = (f.album || '').toLowerCase();
+      const p = (f.appName || f.platform || '').toLowerCase();
+      return t.includes(q) || a.includes(q) || al.includes(q) || p.includes(q);
+    });
+  }, [favList, favQuery]);
 
-  // Auto-scroll to now playing row (Item 29)
+  const displayItems = panelMode === 'favorites' ? filteredFavorites : items;
+
   const nowPlayingRowRef = useRef(null);
   const containerRef = useRef(null);
   const [isUserHovering, setIsUserHovering] = useState(false);
 
   useEffect(() => {
-    if (!isUserHovering && nowPlayingRowRef.current) {
+    if (panelMode === 'queue' && !isUserHovering && nowPlayingRowRef.current) {
       nowPlayingRowRef.current.scrollIntoView({
         block: 'nearest',
         behavior: 'smooth',
       });
     }
-  }, [currentTrack?.id, currentTrack?.title, isUserHovering]);
+  }, [panelMode, currentTrack?.id, currentTrack?.title, isUserHovering]);
 
-  const handleCardKeyDown = (e, idx, trackUri, queueOffset, track) => {
+  const handleTrackActivate = (track, queueOffset) => {
+    if (!onPlayTrack) return;
+    const targetRef = track.uri || track.sourceUrl || track.id || null;
+    onPlayTrack(targetRef, queueOffset, track, meta.contextUri);
+  };
+
+  const handleRemoveFavorite = async (e, favTrack) => {
+    e.stopPropagation();
+    if (onToggleFavorite) {
+      await onToggleFavorite(favTrack, false);
+    } else {
+      await MediaService.toggleFavorite(favTrack, false);
+    }
+  };
+
+  const handleCardKeyDown = (e, idx, queueOffset, track) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      if (onPlayTrack) onPlayTrack(trackUri, queueOffset, track, meta.contextUri);
+      handleTrackActivate(track, queueOffset);
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       const nextCard = containerRef.current?.children[idx + 1];
@@ -131,118 +158,119 @@ const QueuePanel = ({
     }
   };
 
-  const currentIndex = displayItems.findIndex((t) => isTrackMatch(t, currentTrack));
+  const currentIndex = items.findIndex((t) => isTrackMatch(t, currentTrack));
 
   return (
-    <div 
+    <div
       className="queue-panel-compact"
       onMouseEnter={() => setIsUserHovering(true)}
       onMouseLeave={() => setIsUserHovering(false)}
     >
-      {/* Header Bar with Inlined Count and Separated Profile / Close Buttons */}
+      {/* Header Bar with Mode Switcher (Up Next / Favorites) and Hide Button */}
       <div className="queue-header-bar">
         <div className="queue-header-info">
-          <div className="queue-title-badge" title={rawSource}>
-            <ListMusic size={13} className="queue-badge-icon" />
-            <span className="queue-title-text">
-              {headerTitle} {displayItems.length > 0 && <span className="queue-inline-count">· {displayItems.length}</span>}
-            </span>
+          <div className="queue-mode-tabs" role="tablist" aria-label="Queue view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelMode === 'queue'}
+              className={`queue-mode-pill ${panelMode === 'queue' ? 'active' : ''}`}
+              onClick={() => setPanelMode('queue')}
+            >
+              <ListMusic size={12} className="queue-badge-icon" />
+              <span className="queue-mode-label">
+                {panelMode === 'queue' ? headerTitle : 'Up Next'}
+              </span>
+              {items.length > 0 && <span className="queue-inline-count">{items.length}</span>}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panelMode === 'favorites'}
+              className={`queue-mode-pill ${panelMode === 'favorites' ? 'active' : ''}`}
+              onClick={() => setPanelMode('favorites')}
+            >
+              <Heart size={11} className="queue-fav-icon" fill={panelMode === 'favorites' ? 'currentColor' : 'none'} />
+              <span className="queue-mode-label">Favorites</span>
+              {favList.length > 0 && <span className="queue-inline-count">{favList.length}</span>}
+            </button>
           </div>
         </div>
 
-        <div className="queue-user-area">
-          {isAuthenticated ? (
-            <>
-              <div 
-                className="user-pill-clean" 
-                title={`Logged in as ${user?.display_name || 'Spotify User'}`}
-              >
-                {user?.images?.[0]?.url ? (
-                  <img src={user.images[0].url} alt="" className="user-mini-avatar" />
-                ) : (
-                  <span className="user-default-icon">👤</span>
-                )}
-                <span className="user-mini-name">{user?.display_name?.split(' ')[0] || 'User'}</span>
-              </div>
-              <button 
-                type="button" 
-                className="dock-hide-circle-btn" 
-                onClick={() => {
-                  if (typeof window !== 'undefined' && window.electronAPI?.scrollHide) {
-                    window.electronAPI.scrollHide();
-                  }
-                }} 
-                title="Hide Dock"
-                aria-label="Hide Dock"
-              >
-                ×
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="connect-mini-pill"
-                onClick={onLogin}
-                title="Connect Spotify for live Up Next queue & history"
-                aria-label="Connect Spotify"
-              >
-                <LogIn size={12} />
-                <span>Connect</span>
-              </button>
-              <button 
-                type="button" 
-                className="dock-hide-circle-btn" 
-                onClick={() => {
-                  if (typeof window !== 'undefined' && window.electronAPI?.scrollHide) {
-                    window.electronAPI.scrollHide();
-                  }
-                }} 
-                title="Hide Dock"
-                aria-label="Hide Dock"
-              >
-                ×
-              </button>
-            </>
-          )}
-        </div>
+        {currentTrack?.title && (
+          <div className="queue-user-area">
+            <div
+              className="user-pill-clean platform-pill-clean"
+              style={{ '--platform-color': platformMeta.color }}
+            >
+              <span className="user-mini-name">{platformMeta.shortName}</span>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Cards Area with Smooth Scroll, Now-Playing Highlight, and Equalizer */}
-      <div 
-        className="queue-cards-area" 
+      {/* Search bar in Favorites Mode */}
+      {panelMode === 'favorites' && favList.length > 0 && (
+        <div className="queue-fav-search-wrap">
+          <Search size={11} className="queue-fav-search-icon" />
+          <input
+            type="text"
+            className="queue-fav-search-input"
+            placeholder="Search saved favorites..."
+            value={favQuery}
+            onChange={(e) => setFavQuery(e.target.value)}
+            onKeyDown={(e) => e.stopPropagation()}
+            aria-label="Search saved favorites"
+          />
+          {favQuery && (
+            <button
+              type="button"
+              className="queue-fav-search-clear"
+              onClick={() => setFavQuery('')}
+              aria-label="Clear search"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Cards Area */}
+      <div
+        className="queue-cards-area"
         ref={containerRef}
         onWheel={(e) => e.stopPropagation()}
       >
         {displayItems.length > 0 ? (
           displayItems.map((track, idx) => {
-            const trackTitle = track.title || 'Unknown Title';
+            const trackTitle = track.title || track.name || 'Unknown Title';
             const trackArtist = track.artist || 'Unknown Artist';
-            const isCurrent = isTrackMatch(track, currentTrack);
-            
-            const durationFormatted = formatDuration(track.duration_ms || track.duration);
+            const isCurrent = !!track.isCurrent || isTrackMatch(track, currentTrack);
+            const durationFormatted = formatDuration(track.duration_ms || track.durationMs || track.duration);
 
-            const trackUri = track.uri || (track.id ? (track.id.startsWith('spotify:') ? track.id : `spotify:track:${track.id}`) : null);
-
-            let queueOffset = null;
-            if (currentIndex !== -1) {
-              queueOffset = idx - currentIndex;
+            let queueOffset = 0;
+            if (isCurrent) {
+              queueOffset = 0;
+            } else if (panelMode === 'queue') {
+              queueOffset = currentIndex !== -1 ? idx - currentIndex : idx + 1;
+              if (queueOffset === 0) queueOffset = 1;
             } else {
               queueOffset = idx + 1;
             }
 
+            const itemPlatform = track.platform ? getPlatformMeta(track.platform, track.appName) : null;
+
             return (
               <div
-                key={track.id || track.uri || idx}
-                ref={isCurrent ? nowPlayingRowRef : null}
+                key={track.key || track.id || track.uri || idx}
+                ref={panelMode === 'queue' && isCurrent ? nowPlayingRowRef : null}
                 className={`queue-card ${isCurrent ? 'now-playing-row' : ''}`}
                 role="button"
                 tabIndex={0}
-                onClick={() => onPlayTrack && onPlayTrack(trackUri, queueOffset, track, meta.contextUri)}
-                onKeyDown={(e) => handleCardKeyDown(e, idx, trackUri, queueOffset, track)}
-                title={`Play: ${trackTitle} - ${trackArtist}`}
+                onClick={() => handleTrackActivate(track, queueOffset)}
+                onKeyDown={(e) => handleCardKeyDown(e, idx, queueOffset, track)}
               >
-                {/* Thumbnail with Equalizer & Play Hover (Items 30 & 35) */}
                 <div className="queue-card-art">
                   <img
                     src={track.albumArt || '/default-album-art.png'}
@@ -252,7 +280,6 @@ const QueuePanel = ({
                     }}
                   />
 
-                  {/* Equalizer overlay on currently playing thumbnail (Item 30) */}
                   {isCurrent ? (
                     <div className={`queue-playing-eq ${!isPlaying ? 'paused' : ''}`}>
                       <span className="eq-bar eq-1" />
@@ -260,38 +287,50 @@ const QueuePanel = ({
                       <span className="eq-bar eq-3" />
                     </div>
                   ) : (
-                    /* Play icon hover scrim (Item 35) */
                     <div className="queue-card-play-overlay">
                       <Play size={11} fill="#fff" />
                     </div>
                   )}
                 </div>
 
-                {/* Song Title (Semi-bold) & Artist (Dimmer #b3b3b3) (Items 37 & 38) */}
                 <div className="queue-card-text">
                   <MarqueeText text={trackTitle} className="queue-card-title" speed={26} gap={28} />
-                  <span className="queue-card-artist" title={track.artist || ''}>
+                  <span className="queue-card-artist">
                     {formatArtists(trackArtist)}
+                    {panelMode === 'favorites' && itemPlatform ? ` · ${itemPlatform.shortName}` : ''}
+                    {panelMode === 'queue' && track.isHistory && !isCurrent ? ' · Played' : ''}
                   </span>
                 </div>
 
-                {/* Duration on the right (Item 34) */}
-                {durationFormatted && (
-                  <div className="queue-card-duration">
-                    {durationFormatted}
-                  </div>
+                {panelMode === 'favorites' ? (
+                  <button
+                    type="button"
+                    className="queue-fav-remove-btn"
+                    onClick={(e) => handleRemoveFavorite(e, track)}
+                    aria-label={`Remove ${trackTitle} from Favorites`}
+                  >
+                    <Heart size={12} fill="var(--accent, #1db954)" color="var(--accent, #1db954)" />
+                  </button>
+                ) : (
+                  durationFormatted && (
+                    <div className="queue-card-duration">
+                      {durationFormatted}
+                    </div>
+                  )
                 )}
               </div>
             );
           })
         ) : (
           <div className="queue-placeholder">
-            {isAuthenticated ? (
-              <span>Queue is empty. Queue tracks in Spotify to see them here.</span>
+            {panelMode === 'favorites' ? (
+              favQuery.trim()
+                ? `No saved favorites matching "${favQuery.trim()}"`
+                : 'No saved favorites yet. Tap the heart button on any track to save it locally.'
+            ) : currentTrack?.title ? (
+              <span>Session history &amp; related tracks for {platformMeta.displayName} will appear here</span>
             ) : (
-              <span onClick={onLogin} style={{ cursor: 'pointer' }}>
-                Connect Spotify to unlock Up Next queue & history ➔
-              </span>
+              <span>Play a track on any platform to view history &amp; related tracks</span>
             )}
           </div>
         )}

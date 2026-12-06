@@ -3,7 +3,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback } fr
 const SettingsContext = createContext(null);
 
 export const DEFAULT_SETTINGS = {
-  version: '2.5.4',
+  version: '2.6.0',
   position: {
     mode: 'top',
     style: 'full',
@@ -154,8 +154,22 @@ export const DEFAULT_SETTINGS = {
     discordPartySync: true,
     discordClientId: '1565344513881411667',
     discordPublicKey: '830403cc06e95f9d1cd3ef64cb4e1eac37327e5a819b6aeca518cc020e8528f7',
-    spotifyClientId: '',
-    spotifyRedirectUri: 'http://127.0.0.1:8888/callback',
+  },
+  platforms: {
+    switchMode: 'auto',
+    pinnedPlatform: 'auto',
+    enabled: {
+      spotify: true,
+      ytmusic: true,
+      applemusic: true,
+      tidal: true,
+      deezer: true,
+      soundcloud: true,
+      amazonmusic: true,
+      youtube: false,
+      browser: false,
+      local: true,
+    },
   },
 };
 
@@ -602,6 +616,14 @@ export function SettingsProvider({ children }) {
             },
           },
           behavior: { ...prev.behavior, ...(partial.behavior || {}) },
+          platforms: {
+            ...(prev.platforms || {}),
+            ...(partial.platforms || {}),
+            enabled: {
+              ...(prev.platforms?.enabled || {}),
+              ...(partial.platforms?.enabled || {}),
+            },
+          },
         };
         if (isVisual) {
           applyCssVariables(next);
@@ -801,7 +823,7 @@ export function SettingsProvider({ children }) {
       const targetPreset = allPresets.find((p) => p.id === presetId) || settings.theming;
       const payload = {
         app: 'ksync',
-        version: '2.5.4',
+        version: '2.6.0',
         exportedAt: new Date().toISOString(),
         theme: targetPreset,
       };

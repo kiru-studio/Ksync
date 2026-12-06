@@ -3,19 +3,17 @@ import {
   Palette,
   Layout,
   Compass,
-  User,
   Info,
+  Headphones,
+  Bluetooth,
   Pin,
   Sparkles,
   Volume2,
   ExternalLink,
-  LogOut,
-  LogIn,
   RotateCcw,
   Radio,
   Check,
   Laptop,
-  Smartphone,
   Tv,
   Speaker,
   Keyboard,
@@ -63,7 +61,8 @@ import {
   Target,
 } from 'lucide-react';
 import { useSettings, PRESET_THEMES, DEFAULT_SETTINGS } from '../context/SettingsContext';
-import SpotifyService from '../services/SpotifyService';
+import MediaService from '../services/SpotifyService';
+import { SUPPORTED_PLATFORMS, getPlatformMeta } from '../utils/platforms';
 import appIcon from '../../assets/app-icon.png';
 
 // WCAG 2.1 Contrast & Color Utility Helpers
@@ -149,23 +148,17 @@ const LYRIC_GLOW_SWATCHES = [
 
 export default function SettingsApp() {
   const [activeTab, setActiveTab] = useState('appearance');
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [user, setUser] = useState(null);
   const [devices, setDevices] = useState([]);
   const [currentDeviceId, setCurrentDeviceId] = useState(null);
   const [transferringDeviceId, setTransferringDeviceId] = useState(null);
   const [transferFeedback, setTransferFeedback] = useState(null);
   const [playbackBackend, setPlaybackBackend] = useState('smtc');
-  const [authError, setAuthError] = useState(null);
-  const [isAuthenticating, setIsAuthenticating] = useState(false);
-  const [customClientIdInput, setCustomClientIdInput] = useState(settings?.behavior?.spotifyClientId || '');
-  const [clientIdSaveFeedback, setClientIdSaveFeedback] = useState(null);
-  const [showClientGuide, setShowClientGuide] = useState(false);
+  const [smtcState, setSmtcState] = useState(null);
   const [isRefreshingDevices, setIsRefreshingDevices] = useState(false);
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [hotkeyCombo, setHotkeyCombo] = useState('Ctrl + Alt + S');
   const [customHex, setCustomHex] = useState('');
-  const [appVersion, setAppVersion] = useState('2.5.4');
+  const [appVersion, setAppVersion] = useState('2.6.0');
   const [updateStatus, setUpdateStatus] = useState({ state: 'idle', percent: 0, version: null });
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [openAtLogin, setOpenAtLogin] = useState(false);
@@ -305,10 +298,12 @@ export default function SettingsApp() {
     }
   };
 
-  // Check auth, devices, and dock dimensions on mount
+  // Check devices, SMTC state, and dock dimensions on mount
   useEffect(() => {
     document.title = 'ksync Settings & Configurator';
     const api = typeof window !== 'undefined' && window.electronAPI;
+    let unsubSmtc = null;
+    let unsubAudioDevices = null;
 
     const handleFocus = () => {
       if (api && api.showDock) api.showDock();
@@ -323,7 +318,6 @@ export default function SettingsApp() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     if (api) {
-      // Ensure dock is visible and restored in its reserved housing
       if (api.showDock) {
         api.showDock();
       }
@@ -341,44 +335,32 @@ export default function SettingsApp() {
       if (api.getPlaybackBackend) {
         api.getPlaybackBackend().then((b) => setPlaybackBackend(b || 'smtc'));
       }
+      if (api.smtcGetState) {
+        api.smtcGetState().then((s) => { if (s) setSmtcState(s); }).catch(() => {});
+      }
+      if (api.onSmtcPlayerState) {
+        unsubSmtc = api.onSmtcPlayerState((s) => {
+          if (s) setSmtcState(s);
+        });
+      }
 
-      api.spotifyHasTokens().then((hasTokens) => {
-        setIsAuthenticated(!!hasTokens);
-        if (hasTokens) {
-          SpotifyService.init().then(() => {
-            SpotifyService.getCurrentUser().then((profile) => setUser(profile || null));
-            SpotifyService.getDevices().then((devs) => {
-              if (devs) setDevices(devs);
-            });
-            SpotifyService.getCurrentTrack().then((track) => {
-              if (track?.device?.id) setCurrentDeviceId(track.device.id);
-            });
-          });
-        }
+      MediaService.init().then(() => {
+        MediaService.getAudioDevices().then((devs) => {
+          if (Array.isArray(devs)) {
+            setDevices(devs);
+            const activeDev = devs.find((d) => d.isDefault);
+            setCurrentDeviceId(activeDev?.id || null);
+          }
+        });
       });
 
-      if (api.onSpotifyLoginDone) {
-        api.onSpotifyLoginDone(() => {
-          setIsAuthenticated(true);
-          SpotifyService.getCurrentUser().then((profile) => setUser(profile || null));
-          SpotifyService.getDevices().then((devs) => {
-            if (devs) {
-              setDevices(devs);
-              const active = devs.find((d) => d.is_active);
-              if (active?.id) setCurrentDeviceId(active.id);
-            }
-          });
-        });
-      }
-
-      if (api.onSpotifyLogoutDone) {
-        api.onSpotifyLogoutDone(() => {
-          setIsAuthenticated(false);
-          setUser(null);
-          setDevices([]);
-          setCurrentDeviceId(null);
-        });
-      }
+      unsubAudioDevices = MediaService.onAudioDevicesChanged((devs) => {
+        if (Array.isArray(devs)) {
+          setDevices(devs);
+          const activeDev = devs.find((d) => d.isDefault);
+          setCurrentDeviceId(activeDev?.id || null);
+        }
+      });
 
       if (api.getAppVersion) {
         api.getAppVersion().then((v) => { if (v) setAppVersion(v); });
@@ -404,14 +386,16 @@ export default function SettingsApp() {
 
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
-        const api = typeof window !== 'undefined' && window.electronAPI;
-        if (api && api.closeSettingsWindow) {
-          api.closeSettingsWindow();
+        const currentApi = typeof window !== 'undefined' && window.electronAPI;
+        if (currentApi && currentApi.closeSettingsWindow) {
+          currentApi.closeSettingsWindow();
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      if (typeof unsubSmtc === 'function') unsubSmtc();
+      if (typeof unsubAudioDevices === 'function') unsubAudioDevices();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -462,65 +446,18 @@ export default function SettingsApp() {
     }
   };
 
-  useEffect(() => {
-    if (settings?.behavior?.spotifyClientId !== undefined) {
-      setCustomClientIdInput(settings.behavior.spotifyClientId || '');
-    }
-  }, [settings?.behavior?.spotifyClientId]);
-
-  const handleSaveCustomClientId = (newId) => {
-    const trimmed = (newId || '').trim();
-    updateSettings({ behavior: { spotifyClientId: trimmed } });
-    setClientIdSaveFeedback('Client ID applied! Click "Connect Account" to authenticate with your application.');
-    setTimeout(() => setClientIdSaveFeedback(null), 5000);
-  };
-
-  const handleResetCustomClientId = () => {
-    updateSettings({ behavior: { spotifyClientId: '' } });
-    setCustomClientIdInput('');
-    setClientIdSaveFeedback('Reset to default community Spotify Client ID.');
-    setTimeout(() => setClientIdSaveFeedback(null), 5000);
-  };
-
-  const handleLogin = async () => {
-    try {
-      setIsAuthenticating(true);
-      setAuthError(null);
-      await SpotifyService.authenticate();
-      setIsAuthenticated(true);
-      const profile = await SpotifyService.getCurrentUser();
-      setUser(profile || null);
-      const devs = await SpotifyService.getDevices();
-      if (devs) setDevices(devs);
-    } catch (err) {
-      setAuthError(err.message || 'Login failed. If using Development Mode, add your email in Developer Dashboard or enter your own Client ID below.');
-      console.error('[SettingsApp] Login error:', err);
-    } finally {
-      setIsAuthenticating(false);
-    }
-  };
-
-  const handleLogout = () => {
-    SpotifyService.logout();
-    setIsAuthenticated(false);
-    setUser(null);
-    setDevices([]);
-    setCurrentDeviceId(null);
-    setTransferFeedback(null);
-  };
-
   const handleRefreshDevices = async () => {
     setIsRefreshingDevices(true);
     setTransferFeedback(null);
     try {
-      const devs = await SpotifyService.getDevices();
-      if (devs) {
+      const devs = await MediaService.getAudioDevices();
+      if (Array.isArray(devs)) {
         setDevices(devs);
-        const activeDev = devs.find((d) => d.is_active);
-        if (activeDev?.id) setCurrentDeviceId(activeDev.id);
+        const activeDev = devs.find((d) => d.isDefault);
+        setCurrentDeviceId(activeDev?.id || null);
       }
     } catch (_) {}
-    setTimeout(() => setIsRefreshingDevices(false), 500);
+    setTimeout(() => setIsRefreshingDevices(false), 450);
   };
 
   const handleDeviceChange = async (deviceId, deviceName) => {
@@ -528,44 +465,38 @@ export default function SettingsApp() {
     setTransferringDeviceId(deviceId);
     setTransferFeedback(null);
     try {
-      const res = await SpotifyService.transferPlayback([deviceId], true);
+      const res = await MediaService.setAudioDevice(deviceId);
       if (res && res.ok === false) {
-        throw new Error(res.error || 'Transfer failed');
+        throw new Error(res.error || 'Failed to switch default audio output');
       }
-      setCurrentDeviceId(deviceId);
+      if (Array.isArray(res?.devices)) {
+        setDevices(res.devices);
+        const active = res.devices.find((d) => d.isDefault);
+        setCurrentDeviceId(active?.id || deviceId);
+      } else {
+        setCurrentDeviceId(deviceId);
+      }
       setTransferFeedback({
         type: 'success',
-        message: `Playback stream successfully routed to ${deviceName || 'selected endpoint'}.`,
+        message: `Windows default audio output switched to ${deviceName || 'selected device'}.`,
       });
-      setTimeout(async () => {
-        const devs = await SpotifyService.getDevices();
-        if (devs) {
-          setDevices(devs);
-          const active = devs.find((d) => d.id === deviceId || d.is_active);
-          if (active?.id) setCurrentDeviceId(active.id);
-        }
-        setTransferringDeviceId(null);
-      }, 700);
     } catch (err) {
-      console.error('[SettingsApp] Error transferring device:', err);
-      const msg = err.message || '';
-      const userMsg = msg.includes('403') || msg.toLowerCase().includes('premium')
-        ? 'Spotify Premium is required for Spotify Connect endpoint routing.'
-        : `Endpoint transfer error: ${msg || 'Device unreachable'}`;
+      console.error('[SettingsApp] Error switching audio device:', err);
       setTransferFeedback({
         type: 'error',
-        message: userMsg,
+        message: `Audio routing error: ${err.message || 'Endpoint unavailable'}`,
       });
+    } finally {
       setTransferringDeviceId(null);
     }
   };
 
-  // Auto-refresh devices on account tab switch
+  // Auto-refresh Windows audio output devices on Platforms & Audio tab switch
   useEffect(() => {
-    if (activeTab === 'account' && isAuthenticated) {
+    if (activeTab === 'account') {
       handleRefreshDevices();
     }
-  }, [activeTab, isAuthenticated]);
+  }, [activeTab]);
 
   const handlePanelToggle = (panelKey) => {
     const current = layout[panelKey];
@@ -932,8 +863,8 @@ export default function SettingsApp() {
             onClick={() => setActiveTab('account')}
           >
             {activeTab === 'account' && <span className="nav-active-bar" />}
-            <User size={16} className="nav-icon" />
-            <span className="nav-text">Spotify Account</span>
+            <Headphones size={16} className="nav-icon" />
+            <span className="nav-text">Platforms &amp; Audio</span>
           </button>
 
           <button
@@ -3708,7 +3639,7 @@ export default function SettingsApp() {
                           </div>
                           <div>
                             <div className="row-main-label">Mouse Wheel Volume Control</div>
-                            <div className="row-sub-label">Scroll mouse wheel over empty dock canvas to raise or lower Spotify volume</div>
+                            <div className="row-sub-label">Scroll mouse wheel over empty dock canvas to raise or lower active player volume</div>
                           </div>
                         </div>
                         <button
@@ -3832,7 +3763,7 @@ export default function SettingsApp() {
                           </div>
                           <div>
                             <div className="row-main-label">Discord "Listen Along" & Party Link</div>
-                            <div className="row-sub-label">Include session party metadata and direct Spotify sync buttons on your Discord profile</div>
+                            <div className="row-sub-label">Include session party metadata and live playback sync links on your Discord profile</div>
                           </div>
                         </div>
                         <button
@@ -3863,337 +3794,326 @@ export default function SettingsApp() {
           </div>
         )}
 
-        {/* TAB 4: SPOTIFY ACCOUNT & DEVICES */}
+        {/* TAB 4: PLATFORMS & WINDOWS AUDIO */}
         {activeTab === 'account' && (
           <div className="settings-tab-pane">
             <header className="viewport-page-header">
-              <h1 className="viewport-page-title">Spotify Account & Acoustic Matrix</h1>
+              <h1 className="viewport-page-title">Platforms &amp; Audio</h1>
               <p className="viewport-page-desc">
-                High-fidelity session telemetry, native OS synchronization kernel, and acoustic endpoint routing.
+                Manage supported music players, Windows CoreAudio output routing, and zero-API public catalog engines.
               </p>
             </header>
 
-            {/* Auth Error Feedback Alert Banner */}
-            {authError && (
-              <div className="account-auth-error-banner">
-                <div className="auth-error-left">
-                  <AlertCircle size={20} className="auth-error-icon" />
-                  <div className="auth-error-content">
-                    <div className="auth-error-title">Spotify Authorization Feedback</div>
-                    <div className="auth-error-desc">{authError}</div>
-                    {(authError.includes('403') || authError.includes('whitelisted') || authError.includes('denied') || authError.includes('Development') || authError.includes('INVALID_CLIENT')) && (
-                      <div className="auth-error-tip">
-                        💡 <strong>Why this happens:</strong> Spotify apps in Development Mode are restricted by Spotify to 25 invited accounts. To connect any Spotify account freely, enter your own personal Spotify Client ID in the configuration deck below.
+            {/* 6.0: Supported Media Platforms & Auto-Switch */}
+            {(() => {
+              const platformsCfg = settings.platforms || {};
+              const switchMode = platformsCfg.switchMode || 'auto';
+              const pinnedPlatform = platformsCfg.pinnedPlatform || 'auto';
+              const enabledMap = platformsCfg.enabled || {};
+              const activePlatformMeta = smtcState?.title
+                ? getPlatformMeta(smtcState.platform, smtcState.appName)
+                : null;
+              const openSessions = Array.isArray(smtcState?.availableSessions)
+                ? smtcState.availableSessions
+                : [];
+              const enabledCount = SUPPORTED_PLATFORMS.filter((p) => enabledMap[p.id] !== false).length;
+              const isMusicOnlyPreset = enabledMap.youtube !== true && enabledMap.browser !== true;
+              const badgeShortCode = {
+                spotify: 'SP',
+                ytmusic: 'YT',
+                applemusic: 'AM',
+                tidal: 'TD',
+                deezer: 'DZ',
+                soundcloud: 'SC',
+                amazonmusic: 'AZ',
+                youtube: 'TV',
+                browser: 'WB',
+                local: 'LC',
+              };
+
+              return (
+                <section className="settings-level1-card platforms-matrix-deck">
+                  <div className="card-top-header flex-between">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                      <div className="card-icon-badge engine-badge">
+                        <Radio size={16} />
                       </div>
-                    )}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="auth-error-close"
-                  onClick={() => setAuthError(null)}
-                  title="Dismiss error"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            )}
-
-            {/* 6.1: Profile Membership Hero Card */}
-            <section className="settings-level1-card account-pro-deck">
-              <div className="account-pro-deck-glow" />
-              <div className="account-pro-main-row">
-                {/* Avatar */}
-                <div className="account-pro-avatar-slot">
-                  <div className="account-pro-avatar-ring">
-                    {user?.images?.[0]?.url ? (
-                      <img src={user.images[0].url} alt={user?.display_name || 'Spotify'} className="account-pro-avatar-img" />
-                    ) : (
-                      <div className="account-pro-avatar-fallback">
-                        <User size={30} />
+                      <div>
+                        <h3 className="card-title-text">Media Platforms & Sources</h3>
+                        <p className="card-desc-text">
+                          Native Windows SMTC & WASAPI integration for lyrics, playback controls, per-app volume, and Discord RPC.
+                        </p>
                       </div>
-                    )}
+                    </div>
+                    <span className="platforms-count-pill">
+                      {enabledCount} / {SUPPORTED_PLATFORMS.length} Enabled
+                    </span>
                   </div>
-                </div>
 
-                {/* Identity */}
-                <div className="account-pro-identity">
-                  <h2 className="account-pro-name">
-                    {user?.display_name || (isAuthenticated ? 'Spotify Subscriber' : 'No Account Linked')}
-                  </h2>
-
-                  <div className="account-pro-details">
-                    <span className="account-pro-email">{user?.email || 'OAuth 2.0 PKCE Session Active'}</span>
-                    {user?.country && (
-                      <span className="account-pro-region"> · REGION: {user.country}</span>
-                    )}
-                  </div>
-                </div>
-
-                {/* Hero Actions */}
-                <div className="account-pro-actions">
-                  <button
-                    type="button"
-                    className="account-pro-btn-spotify"
-                    onClick={() => {
-                      if (window.electronAPI?.openSpotifyApp) window.electronAPI.openSpotifyApp();
-                    }}
-                    title="Launch official Spotify Desktop Client"
+                  {/* Live Session Banner */}
+                  <div
+                    className={`platform-live-session-bar ${smtcState?.title ? 'has-track' : ''}`}
+                    style={
+                      activePlatformMeta
+                        ? { '--active-plat-color': activePlatformMeta.color }
+                        : undefined
+                    }
                   >
-                    <ExternalLink size={13} />
-                    <span>Open Spotify App</span>
-                  </button>
-
-                  {isAuthenticated ? (
-                    <button
-                      type="button"
-                      className="account-pro-btn-signout"
-                      onClick={handleLogout}
-                      title="Disconnect Spotify Session"
-                    >
-                      <LogOut size={13} />
-                      <span>Disconnect</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="account-pro-btn-login"
-                      onClick={handleLogin}
-                      disabled={isAuthenticating}
-                      title="Authorize via Spotify OAuth"
-                    >
-                      {isAuthenticating ? (
-                        <>
-                          <RefreshCw size={13} className="spin-anim" />
-                          <span>Connecting...</span>
-                        </>
+                    <div className="platform-live-left">
+                      {smtcState?.artBase64 ? (
+                        <img
+                          src={smtcState.artBase64}
+                          alt=""
+                          className="platform-live-art"
+                        />
                       ) : (
-                        <>
-                          <LogIn size={13} />
-                          <span>Connect Account</span>
-                        </>
+                        <div className="platform-live-art-fallback">
+                          <Music size={15} />
+                        </div>
                       )}
-                    </button>
-                  )}
-                </div>
-              </div>
+                      <div className="platform-live-meta">
+                        <div className="platform-live-title-row">
+                          <span
+                            className={`platform-live-dot ${smtcState?.isPlaying ? 'pulsing' : ''}`}
+                            style={{
+                              backgroundColor: activePlatformMeta ? activePlatformMeta.color : '#52525b',
+                            }}
+                          />
+                          <span className="platform-live-title">
+                            {smtcState?.title || 'Waiting for media playback'}
+                          </span>
+                          {activePlatformMeta && (
+                            <span
+                              className="platform-live-badge"
+                              style={{
+                                color: activePlatformMeta.color,
+                                borderColor: `${activePlatformMeta.color}44`,
+                                background: `${activePlatformMeta.color}18`,
+                              }}
+                            >
+                              {activePlatformMeta.displayName} · {smtcState?.isPlaying ? 'Playing' : 'Paused'}
+                            </span>
+                          )}
+                        </div>
+                        <span className="platform-live-sub">
+                          {smtcState?.title
+                            ? `${smtcState.artist || 'Unknown Artist'}${smtcState.album ? ` · ${smtcState.album}` : ''}`
+                            : 'Start playing on YouTube Music, Spotify, Apple Music, TIDAL, or any local player'}
+                        </span>
+                      </div>
+                    </div>
 
-              {/* High-Tech Telemetry Strip */}
-              <div className="account-pro-telemetry-strip">
-                <div className="telemetry-stat-cell">
-                  <span className="stat-label">SECURITY PROTOCOL</span>
-                  <span className="stat-value">
-                    <CheckCircle2 size={12} className="stat-icon-green" />
-                    PKCE (Client-Side Auth)
-                  </span>
-                </div>
-                <div className="telemetry-separator" />
-                <div className="telemetry-stat-cell">
-                  <span className="stat-label">STREAM FIDELITY</span>
-                  <span className="stat-value">
-                    <Activity size={12} className="stat-icon-green" />
-                    320 kbps Master Audio
-                  </span>
-                </div>
-                <div className="telemetry-separator" />
-                <div className="telemetry-stat-cell">
-                  <span className="stat-label">ENGINE LATENCY</span>
-                  <span className="stat-value">
-                    <span className="latency-indicator">&lt; 1.8ms</span>
-                    Native OS Hook
-                  </span>
-                </div>
-              </div>
-            </section>
+                    {openSessions.length > 1 && (
+                      <div className="platform-session-pills">
+                        {openSessions.map((sess) => {
+                          const meta = getPlatformMeta(sess.platform, sess.appName);
+                          const isCurrent = sess.sessionId === smtcState?.sessionId;
+                          return (
+                            <button
+                              key={sess.sessionId}
+                              type="button"
+                              className={`platform-session-chip ${isCurrent ? 'active' : ''}`}
+                              style={{ '--platform-color': meta.color }}
+                              onClick={() => {
+                                if (window.electronAPI?.smtcSwitchSession) {
+                                  window.electronAPI.smtcSwitchSession(sess.sessionId);
+                                }
+                              }}
+                              title={`Switch dock to ${meta.displayName}: ${sess.title}`}
+                            >
+                              <span>{meta.shortName}</span>
+                              {sess.isPlaying && <span className="session-playing-tag">▶</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
 
-            {/* Custom Spotify Client ID Card */}
-            <section className="settings-level1-card account-clientid-deck">
-              <div className="card-top-header">
-                <div className="card-icon-badge engine-badge">
-                  <Zap size={16} />
-                </div>
-                <div>
-                  <h3 className="card-title-text">Spotify Developer Client ID</h3>
-                  <p className="card-desc-text">
-                    Use your personal Spotify Developer App Client ID to connect any Spotify account without whitelist limitations.
-                  </p>
-                </div>
-              </div>
+                  {/* Compact Mode & Filtering Controls Strip */}
+                  <div className="platform-controls-strip">
+                    <div className="platform-control-block">
+                      <div className="platform-control-labels">
+                        <span className="row-main-label">Session Switching</span>
+                        <span className="row-sub-label">How Ksync picks between multiple open players</span>
+                      </div>
+                      <div className="platform-control-actions">
+                        <div className="platform-mode-toggle-group">
+                          <button
+                            type="button"
+                            className={`platform-mode-btn ${switchMode === 'auto' ? 'active' : ''}`}
+                            onClick={() => updateSettings({ platforms: { switchMode: 'auto', pinnedPlatform: 'auto' } })}
+                          >
+                            Auto-Switch
+                          </button>
+                          <button
+                            type="button"
+                            className={`platform-mode-btn ${switchMode === 'pinned' ? 'active' : ''}`}
+                            onClick={() =>
+                              updateSettings({
+                                platforms: {
+                                  switchMode: 'pinned',
+                                  pinnedPlatform: pinnedPlatform === 'auto' ? 'spotify' : pinnedPlatform,
+                                },
+                              })
+                            }
+                          >
+                            Pin Platform
+                          </button>
+                        </div>
+                        {switchMode === 'pinned' && (
+                          <select
+                            className="platform-pin-select"
+                            value={pinnedPlatform === 'auto' ? 'spotify' : pinnedPlatform}
+                            onChange={(e) =>
+                              updateSettings({
+                                platforms: { switchMode: 'pinned', pinnedPlatform: e.target.value },
+                              })
+                            }
+                            aria-label="Pinned platform"
+                          >
+                            {SUPPORTED_PLATFORMS.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    </div>
 
-              <div className="clientid-input-composite-row">
-                <div className="clientid-input-wrapper">
-                  <input
-                    type="text"
-                    value={customClientIdInput}
-                    onChange={(e) => setCustomClientIdInput(e.target.value)}
-                    placeholder="Default Client ID (9aaae8f6921b4ad3a5b068067d87c0ac)"
-                    className="clientid-text-input"
-                    spellCheck="false"
-                  />
-                  {customClientIdInput && (
-                    <button
-                      type="button"
-                      className="clientid-clear-btn"
-                      onClick={() => setCustomClientIdInput('')}
-                      title="Clear"
-                    >
-                      <X size={13} />
-                    </button>
-                  )}
-                </div>
-
-                <div className="clientid-action-buttons">
-                  <button
-                    type="button"
-                    className="clientid-save-btn"
-                    onClick={() => handleSaveCustomClientId(customClientIdInput)}
-                    disabled={customClientIdInput.trim() === (settings?.behavior?.spotifyClientId || '').trim()}
-                  >
-                    <Save size={13} />
-                    <span>Apply ID</span>
-                  </button>
-
-                  {Boolean(settings?.behavior?.spotifyClientId) && (
-                    <button
-                      type="button"
-                      className="clientid-reset-btn"
-                      onClick={handleResetCustomClientId}
-                      title="Reset to default community Client ID"
-                    >
-                      <RotateCcw size={13} />
-                      <span>Use Default</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {clientIdSaveFeedback && (
-                <div className="clientid-feedback-banner">
-                  <CheckCircle2 size={14} className="feedback-icon" />
-                  <span>{clientIdSaveFeedback}</span>
-                </div>
-              )}
-
-              {/* Collapsible Setup Guide */}
-              <div className="clientid-guide-expander">
-                <button
-                  type="button"
-                  className="clientid-guide-toggle-btn"
-                  onClick={() => setShowClientGuide(!showClientGuide)}
-                >
-                  <span>How to create your own free Spotify Client ID (takes 30 seconds)</span>
-                  <ChevronDown
-                    size={14}
-                    style={{
-                      transform: showClientGuide ? 'rotate(180deg)' : 'rotate(0deg)',
-                      transition: 'transform 0.2s ease',
-                    }}
-                  />
-                </button>
-
-                {showClientGuide && (
-                  <div className="clientid-guide-body">
-                    <ol className="clientid-steps-list">
-                      <li>
-                        Go to the official{' '}
+                    <div className="platform-control-block">
+                      <div className="platform-control-labels">
+                        <span className="row-main-label">Source Scope</span>
+                        <span className="row-sub-label">Filter out non-music browser & YouTube video tabs</span>
+                      </div>
+                      <div className="platform-mode-toggle-group">
                         <button
                           type="button"
-                          className="link-btn-inline"
-                          onClick={() => {
-                            if (window.electronAPI?.openExternalUrl) {
-                              window.electronAPI.openExternalUrl('https://developer.spotify.com/dashboard');
-                            }
-                          }}
+                          className={`platform-mode-btn ${isMusicOnlyPreset ? 'active' : ''}`}
+                          onClick={() =>
+                            updateSettings({
+                              platforms: {
+                                enabled: {
+                                  spotify: true,
+                                  ytmusic: true,
+                                  applemusic: true,
+                                  tidal: true,
+                                  deezer: true,
+                                  soundcloud: true,
+                                  amazonmusic: true,
+                                  local: true,
+                                  youtube: false,
+                                  browser: false,
+                                },
+                              },
+                            })
+                          }
                         >
-                          Spotify Developer Dashboard <ExternalLink size={11} />
-                        </button>{' '}
-                        and sign in with your Spotify account.
-                      </li>
-                      <li>
-                        Click <strong>Create App</strong> and fill in:
-                        <ul>
-                          <li><strong>App Name:</strong> <code>ksync</code></li>
-                          <li><strong>App Description:</strong> <code>Desktop Music Dock</code></li>
-                          <li><strong>Redirect URI:</strong> <code>http://127.0.0.1:8888/callback</code></li>
-                          <li>Check the box for <strong>Web API</strong></li>
-                        </ul>
-                      </li>
-                      <li>Click <strong>Save</strong>.</li>
-                      <li>In your newly created app, go to <strong>Settings</strong> and copy the <strong>Client ID</strong>.</li>
-                      <li>Paste it into the field above, click <strong>Apply ID</strong>, then click <strong>Connect Account</strong> above!</li>
-                    </ol>
-                  </div>
-                )}
-              </div>
-            </section>
-
-            {/* 6.2: Dual-Core Audio Engine Synchronization Deck */}
-            <section className="settings-level1-card audio-engine-deck">
-              <div className="card-top-header">
-                <div className="card-icon-badge engine-badge">
-                  <Activity size={16} />
-                </div>
-                <div>
-                  <h3 className="card-title-text">Dual-Engine Synchronization Architecture</h3>
-                  <p className="card-desc-text">
-                    Direct local Windows media kernel coupled with Spotify Web cloud services for zero-rate-limit telemetry.
-                  </p>
-                </div>
-              </div>
-
-              <div className="engine-nodes-grid">
-                {/* Engine 1: Windows SMTC Hook */}
-                <div className="engine-node-card active-engine">
-                  <div className="engine-node-top">
-                    <div className="engine-node-icon-box smtc">
-                      <Laptop size={18} />
-                    </div>
-                    <div className="engine-node-telemetry">
-                      <div className="soundwave-equalizer active">
-                        <span className="bar bar-1" />
-                        <span className="bar bar-2" />
-                        <span className="bar bar-3" />
-                        <span className="bar bar-4" />
+                          Music Only
+                        </button>
+                        <button
+                          type="button"
+                          className={`platform-mode-btn ${!isMusicOnlyPreset && enabledMap.youtube === true && enabledMap.browser === true ? 'active' : ''}`}
+                          onClick={() =>
+                            updateSettings({
+                              platforms: {
+                                enabled: {
+                                  spotify: true,
+                                  ytmusic: true,
+                                  applemusic: true,
+                                  tidal: true,
+                                  deezer: true,
+                                  soundcloud: true,
+                                  amazonmusic: true,
+                                  local: true,
+                                  youtube: true,
+                                  browser: true,
+                                },
+                              },
+                            })
+                          }
+                        >
+                          Include All
+                        </button>
                       </div>
                     </div>
                   </div>
-                  <div className="engine-node-title">Windows Media Transport Controls (SMTC)</div>
-                  <div className="engine-node-desc">
-                    Real-time local Windows OS media session bridge. Transmits scrub position, play/pause states, and track progress with zero API rate limits.
-                  </div>
-                  <div className="engine-node-footer">
-                    <span className="node-status-badge online">
-                      KERNEL HOOK ACTIVE
-                    </span>
-                    <span className="node-ping-badge">0ms LAG</span>
-                  </div>
-                </div>
 
-                {/* Engine 2: Spotify Web API & LRCLIB Pipeline */}
-                <div className="engine-node-card cloud-engine">
-                  <div className="engine-node-top">
-                    <div className="engine-node-icon-box spotify">
-                      <Music size={18} />
-                    </div>
-                    <div className="engine-node-telemetry">
-                      <span className="cloud-handshake-chip">TLS 1.3 SECURE</span>
-                    </div>
-                  </div>
-                  <div className="engine-node-title">Spotify Cloud & Synced Lyrics Engine</div>
-                  <div className="engine-node-desc">
-                    Retrieves high-resolution album art, synchronized line-by-line karaoke lyrics via LRCLIB, live queue tracks, and Spotify Connect targets.
-                  </div>
-                  <div className="engine-node-footer">
-                    <span className="node-status-badge online">
-                      CONNECTED & VERIFIED
-                    </span>
-                    <span className="node-ping-badge">SYNCED</span>
-                  </div>
-                </div>
-              </div>
-            </section>
+                  {/* Platform Toggles Grid */}
+                  <div className="platforms-toggle-grid">
+                    {SUPPORTED_PLATFORMS.map((plat) => {
+                      const isEnabled = enabledMap[plat.id] !== false;
+                      const isLiveCurrent =
+                        Boolean(smtcState?.title) &&
+                        (smtcState?.platform || '').toLowerCase() === plat.id;
+                      return (
+                        <div
+                          key={plat.id}
+                          className={`platform-toggle-card ${isEnabled ? 'enabled' : 'disabled'} ${isLiveCurrent ? 'is-live-platform' : ''}`}
+                          style={{ '--platform-color': plat.color }}
+                        >
+                          <div className="platform-card-left">
+                            <div
+                              className="platform-monogram-badge"
+                              style={{
+                                color: plat.color,
+                                borderColor: `${plat.color}40`,
+                                background: `${plat.color}16`,
+                              }}
+                            >
+                              {badgeShortCode[plat.id] || plat.shortName.slice(0, 2).toUpperCase()}
+                            </div>
+                            <div className="platform-card-text">
+                              <div className="platform-card-title-row">
+                                <span className="platform-card-name">{plat.name}</span>
+                                {isLiveCurrent && (
+                                  <span className="platform-active-chip">ACTIVE</span>
+                                )}
+                                {plat.launchTarget && (
+                                  <button
+                                    type="button"
+                                    className="platform-launch-mini"
+                                    onClick={() => {
+                                      if (window.electronAPI?.openPlatformApp) {
+                                        window.electronAPI.openPlatformApp(plat.id);
+                                      }
+                                    }}
+                                    title={`Open ${plat.name}`}
+                                  >
+                                    <ExternalLink size={11} />
+                                  </button>
+                                )}
+                              </div>
+                              <span className="platform-card-desc">{plat.description}</span>
+                            </div>
+                          </div>
 
-            {/* 6.3: Acoustic Output Routing (Spotify Connect) */}
+                          <button
+                            type="button"
+                            className={`pill-toggle-switch emerald-switch ${isEnabled ? 'on' : 'off'}`}
+                            onClick={() =>
+                              updateSettings({
+                                platforms: {
+                                  enabled: {
+                                    [plat.id]: !isEnabled,
+                                  },
+                                },
+                              })
+                            }
+                            aria-label={`Toggle ${plat.name}`}
+                          >
+                            <span className="pill-thumb" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })()}
+
+            {/* 6.1: Windows Audio Output Routing (CoreAudio) */}
             <section className="settings-level1-card endpoints-matrix-deck">
               <div className="matrix-header-row">
                 <div className="matrix-header-info">
@@ -4201,9 +4121,9 @@ export default function SettingsApp() {
                     <Speaker size={16} />
                   </div>
                   <div>
-                    <h3 className="card-title-text">Acoustic Output Routing (Spotify Connect)</h3>
+                    <h3 className="card-title-text">Windows Audio Output Routing</h3>
                     <p className="card-desc-text">
-                      Route active audio stream and playback control across authorized endpoints on your network.
+                      Switch your active PC playback output between Speakers, Headphones, Bluetooth, and HDMI devices.
                     </p>
                   </div>
                 </div>
@@ -4213,14 +4133,13 @@ export default function SettingsApp() {
                   className={`matrix-scan-btn ${isRefreshingDevices ? 'scanning' : ''}`}
                   onClick={handleRefreshDevices}
                   disabled={isRefreshingDevices}
-                  title="Scan for available Spotify Connect devices on your network"
+                  title="Scan for active Windows CoreAudio output devices"
                 >
                   <RefreshCw size={13} className={isRefreshingDevices ? 'spinning' : ''} />
-                  <span>{isRefreshingDevices ? 'Scanning...' : 'Scan Endpoints'}</span>
+                  <span>{isRefreshingDevices ? 'Scanning...' : 'Scan Devices'}</span>
                 </button>
               </div>
 
-              {/* Status Feedback Banner */}
               {transferFeedback && (
                 <div className={`endpoint-feedback-banner ${transferFeedback.type}`}>
                   {transferFeedback.type === 'success' ? (
@@ -4240,29 +4159,45 @@ export default function SettingsApp() {
                 </div>
               )}
 
-              {/* Endpoints Grid */}
               <div className="endpoints-grid">
                 {devices.length > 0 ? (
                   devices.map((d) => {
-                    const isCur = d.id === currentDeviceId || d.is_active;
-                    const isTransferring = transferringDeviceId === d.id;
+                    const isCur = !!(d.isDefault || d.id === currentDeviceId);
+                    const isSwitching = transferringDeviceId === d.id;
+                    const devType = (d.type || 'speaker').toLowerCase();
                     const DeviceIcon =
-                      d.type?.toLowerCase() === 'smartphone'
-                        ? Smartphone
-                        : d.type?.toLowerCase() === 'tv'
+                      devType === 'headphones'
+                        ? Headphones
+                        : devType === 'bluetooth'
+                        ? Bluetooth
+                        : devType === 'tv'
                         ? Tv
-                        : d.type?.toLowerCase() === 'speaker'
+                        : devType === 'speaker'
                         ? Speaker
-                        : Laptop;
+                        : Monitor;
+                    const typeDisplay =
+                      devType === 'headphones'
+                        ? 'Headphones'
+                        : devType === 'bluetooth'
+                        ? 'Bluetooth Audio'
+                        : devType === 'tv'
+                        ? 'TV / HDMI Display'
+                        : devType === 'speaker'
+                        ? 'Speakers'
+                        : 'System Audio';
+
                     return (
                       <div
                         key={d.id}
-                        className={`endpoint-card ${isCur ? 'active-output' : ''} ${isTransferring ? 'is-transferring' : ''}`}
+                        className={`endpoint-card ${isCur ? 'active-output' : ''} ${isSwitching ? 'is-transferring' : ''}`}
                         onClick={() => handleDeviceChange(d.id, d.name)}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleDeviceChange(d.id, d.name);
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleDeviceChange(d.id, d.name);
+                          }
                         }}
                       >
                         <div className="endpoint-icon-frame">
@@ -4273,28 +4208,28 @@ export default function SettingsApp() {
                         <div className="endpoint-meta">
                           <div className="endpoint-name-row">
                             <span className="endpoint-name">{d.name}</span>
-                            {d.is_restricted && (
-                              <span className="endpoint-restricted-tag">RESTRICTED</span>
+                            {isCur && (
+                              <span className="endpoint-native-tag">DEFAULT</span>
                             )}
                           </div>
                           <span className="endpoint-type-label">
-                            {d.type || 'Speaker'} · {isCur ? 'Current Master Output' : 'Available for Streaming'}
+                            {typeDisplay} · {isCur ? 'Active Windows Playback Endpoint' : 'Ready for Output'}
                           </span>
                         </div>
 
                         <div className="endpoint-state-slot">
-                          {isTransferring ? (
+                          {isSwitching ? (
                             <div className="endpoint-transferring-badge">
                               <RefreshCw size={11} className="spinning" />
-                              <span>ROUTING STREAM...</span>
+                              <span>SWITCHING...</span>
                             </div>
                           ) : isCur ? (
                             <div className="endpoint-active-badge">
-                              <span>ACTIVE TARGET</span>
+                              <span>ACTIVE OUTPUT</span>
                             </div>
                           ) : (
                             <span className="endpoint-transfer-action">
-                              <span>Route to Endpoint</span>
+                              <span>Set Default</span>
                             </span>
                           )}
                         </div>
@@ -4304,7 +4239,7 @@ export default function SettingsApp() {
                 ) : (
                   <div className="endpoint-card active-output fallback-endpoint">
                     <div className="endpoint-icon-frame">
-                      <Laptop size={20} />
+                      <Monitor size={20} />
                       <span className="endpoint-active-glow-ring" />
                     </div>
                     <div className="endpoint-meta">
@@ -4313,24 +4248,91 @@ export default function SettingsApp() {
                         <span className="endpoint-native-tag">LOCAL MASTER</span>
                       </div>
                       <span className="endpoint-type-label">
-                        PC Speakers & System Audio Hook · Primary Active Playback
+                        Click Scan Devices to enumerate connected speakers, headphones &amp; Bluetooth outputs
                       </span>
                     </div>
                     <div className="endpoint-state-slot">
                       <div className="endpoint-active-badge">
-                        <span>ACTIVE TARGET</span>
+                        <span>ACTIVE OUTPUT</span>
                       </div>
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* Acoustic Routing Helper Info */}
               <div className="endpoint-routing-helper-bar">
                 <Info size={13} className="helper-info-icon" />
                 <span className="helper-info-text">
-                  Spotify Connect devices (smart speakers, phones, smart TVs) on your local network will automatically appear here when playback or the Spotify app is opened on them.
+                  Routes all Windows desktop audio streams immediately via CoreAudio across Console, Multimedia, and Communications roles without restarting players.
                 </span>
+              </div>
+            </section>
+
+            {/* 6.2: Zero-API Dual-Core Engine Architecture */}
+            <section className="settings-level1-card audio-engine-deck">
+              <div className="card-top-header">
+                <div className="card-icon-badge engine-badge">
+                  <Activity size={16} />
+                </div>
+                <div>
+                  <h3 className="card-title-text">Zero-API Dual-Core Engine</h3>
+                  <p className="card-desc-text">
+                    Native Windows media &amp; CoreAudio kernel paired with keyless public catalog and lyrics pipelines.
+                  </p>
+                </div>
+              </div>
+
+              <div className="engine-nodes-grid">
+                {/* Engine 1: Windows SMTC + WASAPI Kernel */}
+                <div className="engine-node-card active-engine">
+                  <div className="engine-node-top">
+                    <div className="engine-node-icon-box smtc">
+                      <Laptop size={18} />
+                    </div>
+                    <div className="engine-node-telemetry">
+                      <div className="soundwave-equalizer active">
+                        <span className="bar bar-1" />
+                        <span className="bar bar-2" />
+                        <span className="bar bar-3" />
+                        <span className="bar bar-4" />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="engine-node-title">Windows SMTC + WASAPI Kernel</div>
+                  <div className="engine-node-desc">
+                    Multi-platform Windows OS media bridge. Captures live track telemetry, dynamic shuffle/repeat controls, per-app WASAPI mixer volume, and CoreAudio output routing with zero rate limits.
+                  </div>
+                  <div className="engine-node-footer">
+                    <span className="node-status-badge online">
+                      <span className="node-status-dot" />
+                      KERNEL HOOK ACTIVE
+                    </span>
+                    <span className="node-ping-badge">{playbackBackend.toUpperCase()} · 0ms</span>
+                  </div>
+                </div>
+
+                {/* Engine 2: Deezer / iTunes / LRCLIB Public Engines */}
+                <div className="engine-node-card active-engine cloud-engine">
+                  <div className="engine-node-top">
+                    <div className="engine-node-icon-box spotify">
+                      <Music size={18} />
+                    </div>
+                    <div className="engine-node-telemetry">
+                      <span className="engine-node-tag cloud">ZERO-KEY API</span>
+                    </div>
+                  </div>
+                  <div className="engine-node-title">Deezer / iTunes / LRCLIB Public Engines</div>
+                  <div className="engine-node-desc">
+                    Zero-login public catalog resolution. Supplies album tracklists &amp; artist top tracks for Up Next, high-res artwork for Discord RPC, and synced karaoke lyrics via LRCLIB.
+                  </div>
+                  <div className="engine-node-footer">
+                    <span className="node-status-badge online">
+                      <span className="node-status-dot" />
+                      PUBLIC ENGINES READY
+                    </span>
+                    <span className="node-ping-badge">NO AUTH</span>
+                  </div>
+                </div>
               </div>
             </section>
           </div>
@@ -4357,7 +4359,7 @@ export default function SettingsApp() {
               </div>
 
               <p className="product-hero-description">
-                Built for music lovers who want real-time synchronized karaoke lyrics, immediate playback control, and live queue tracking without keeping the full Spotify desktop app in view.
+                Built for music lovers who want real-time synchronized karaoke lyrics, multi-platform playback control, local favorites, and live catalog discovery without keeping any full music player window in view.
               </p>
 
               <div className="product-hero-footer">

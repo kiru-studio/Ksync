@@ -388,7 +388,6 @@ const LyricsPanel = ({
       onWheel={(e) => {
         handleWheel(e);
       }}
-      title={`System Volume: ${displayVolume}%${isEffectiveMuted ? ' (Muted)' : ''} (Click, drag, or scroll to adjust)`}
     >
       <button
         type="button"
@@ -397,7 +396,6 @@ const LyricsPanel = ({
           triggerInteraction();
           toggleMute(e);
         }}
-        title={isEffectiveMuted ? "Unmute System" : "Mute System"}
         aria-label="Toggle system mute"
         tabIndex={isExpanded ? 0 : -1}
       >
@@ -453,7 +451,7 @@ const LyricsPanel = ({
           {/* Large Stylized Artist & Track Backdrop Typography */}
           <div className="ambient-meta-cluster">
             <h2 className="ambient-track-title">{currentTrack?.title || 'ksync Audio Stage'}</h2>
-            <div className="ambient-artist-name">{currentTrack?.artist || 'Ready for Spotify playback'}</div>
+            <div className="ambient-artist-name">{currentTrack?.artist || 'Ready for music playback'}</div>
           </div>
 
           {/* Dynamic Ambient Sound Waveform (Mirrored Equalizer) */}
@@ -476,7 +474,7 @@ const LyricsPanel = ({
 
   return (
     <div className="lyrics-panel-compact">
-      {/* Spotify Dedicated Volume Control Pill in Center Panel Header */}
+      {/* System Master Volume Control Pill in Center Panel Header */}
       {renderVolumeControl()}
 
       {/* Continuously Sliding 3-Line Lyrics Stream with Dynamic Vertical Centering */}
@@ -516,14 +514,9 @@ const LyricsPanel = ({
                     onSeek(line.startTime);
                   }
                 }}
-                title={
-                  isClickable
-                    ? `Jump to ${Math.floor(line.startTime / 60)}:${String(Math.floor(line.startTime % 60)).padStart(2, '0')}`
-                    : line.text
-                }
               >
                 {line.isIntro ? (
-                  <div className="lyric-music-wave-badge" title="Musical Interlude">
+                  <div className="lyric-music-wave-badge">
                     <Music size={14} className="music-note-glyph" />
                     <div className="music-wave-bars">
                       <span className="music-note-bar b-1" />

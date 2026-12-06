@@ -9,12 +9,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   smtcPlay: () => ipcRenderer.invoke('smtc-play'),
   smtcPause: () => ipcRenderer.invoke('smtc-pause'),
+  smtcPlayPause: () => ipcRenderer.invoke('smtc-play-pause'),
   smtcSkipNext: () => ipcRenderer.invoke('smtc-skip-next'),
   smtcSkipPrevious: () => ipcRenderer.invoke('smtc-skip-previous'),
   smtcSkipN: (count) => ipcRenderer.invoke('smtc-skip-n', count),
   smtcSkipPrevN: (count) => ipcRenderer.invoke('smtc-skip-prev-n', count),
   smtcSeek: (positionMs) => ipcRenderer.invoke('smtc-seek', positionMs),
-  
+  smtcSetShuffle: (state) => ipcRenderer.invoke('smtc-set-shuffle', state),
+  smtcSetRepeat: (state) => ipcRenderer.invoke('smtc-set-repeat', state),
+  smtcSwitchSession: (sessionId) => ipcRenderer.invoke('smtc-switch-session', sessionId),
+  smtcGetState: () => ipcRenderer.invoke('smtc-get-state'),
+
+  // Dock Window Visibility & Dimensions
   onDockVisibilityChange: (callback) => {
     const sub = (event, isVisible) => callback(isVisible);
     ipcRenderer.on('dock-visible', sub);
@@ -42,44 +48,41 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onMouseEnter: () => ipcRenderer.send('mouse-enter'),
   onMouseLeave: () => ipcRenderer.send('mouse-leave'),
   scrollHide: () => ipcRenderer.send('scroll-hide'),
-  spotifyLogin: () => ipcRenderer.invoke('spotify-login'),
-  spotifyHasTokens: () => ipcRenderer.invoke('spotify-has-tokens'),
-  spotifyLogout: () => ipcRenderer.send('spotify-logout'),
-  onSpotifyLoginDone: (callback) => {
-    const sub = () => callback();
-    ipcRenderer.on('spotify-login-done', sub);
-    return () => ipcRenderer.removeListener('spotify-login-done', sub);
+
+  // Zero-Auth Public Catalog Queue & Lyrics APIs
+  mediaGetQueue: (currentTrack) => ipcRenderer.invoke('media-get-queue', currentTrack),
+  mediaGetLyrics: (track) => ipcRenderer.invoke('media-get-lyrics', track),
+  // Transition aliases (zero Spotify Web API)
+  spotifyGetQueue: (currentTrack) => ipcRenderer.invoke('media-get-queue', currentTrack),
+  spotifyGetLyrics: (track) => ipcRenderer.invoke('media-get-lyrics', track),
+
+  // Local Persistent Favorites APIs
+  favoritesList: () => ipcRenderer.invoke('favorites-list'),
+  favoritesCheck: (payload) => ipcRenderer.invoke('favorites-check', payload),
+  favoritesToggle: (payload, shouldSave) => ipcRenderer.invoke('favorites-toggle', payload, shouldSave),
+  onFavoritesChanged: (callback) => {
+    const sub = (event, data) => callback(data);
+    ipcRenderer.on('favorites-changed', sub);
+    return () => ipcRenderer.removeListener('favorites-changed', sub);
   },
-  onSpotifyLogoutDone: (callback) => {
-    ipcRenderer.on('spotify-logout-done', () => callback());
+
+  // Windows CoreAudio Output Devices APIs
+  getAudioDevices: () => ipcRenderer.invoke('get-audio-devices'),
+  setAudioDevice: (deviceId) => ipcRenderer.invoke('set-audio-device', deviceId),
+  onAudioDevicesChanged: (callback) => {
+    const sub = (event, devices) => callback(devices);
+    ipcRenderer.on('audio-devices-changed', sub);
+    return () => ipcRenderer.removeListener('audio-devices-changed', sub);
   },
-  spotifyGetPlayer: () => ipcRenderer.invoke('spotify-get-player'),
-  spotifyGetQueue: (currentTrack) => ipcRenderer.invoke('spotify-get-queue', currentTrack),
-  spotifyGetLyrics: (track) => ipcRenderer.invoke('spotify-get-lyrics', track),
-  spotifyPlay: () => ipcRenderer.invoke('spotify-play'),
-  spotifyPlayTrack: (uri) => ipcRenderer.invoke('spotify-play-track', uri),
-  spotifyPause: () => ipcRenderer.invoke('spotify-pause'),
-  spotifySkipNext: () => ipcRenderer.invoke('spotify-skip-next'),
-  spotifySkipPrevious: () => ipcRenderer.invoke('spotify-skip-previous'),
-  spotifySetVolume: (volume) => ipcRenderer.invoke('spotify-set-volume', volume),
-  spotifySeek: (positionMs) => ipcRenderer.invoke('spotify-seek', positionMs),
-  spotifySetShuffle: (state) => ipcRenderer.invoke('spotify-set-shuffle', state),
-  spotifySetRepeat: (state) => ipcRenderer.invoke('spotify-set-repeat', state),
-  spotifyGetCurrentUser: () => ipcRenderer.invoke('spotify-get-current-user'),
-  spotifyGetDevices: () => ipcRenderer.invoke('spotify-get-devices'),
-  spotifyTransferPlayback: (deviceIds, play) =>
-    ipcRenderer.invoke('spotify-transfer-playback', deviceIds, play),
-  spotifyCheckSavedTracks: (payload) => ipcRenderer.invoke('spotify-check-saved-tracks', payload),
-  spotifySaveTrack: (payload) => ipcRenderer.invoke('spotify-save-track', payload),
-  spotifyRemoveTrack: (payload) => ipcRenderer.invoke('spotify-remove-track', payload),
-  spotifyGetAudioFeatures: (payload) => ipcRenderer.invoke('spotify-get-audio-features', payload),
 
   // Settings & Configuration APIs
   getSettings: () => ipcRenderer.invoke('get-settings'),
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
   resetSettings: () => ipcRenderer.invoke('reset-settings'),
   onSettingsChanged: (callback) => {
-    ipcRenderer.on('settings-changed', (event, s) => callback(s));
+    const sub = (event, s) => callback(s);
+    ipcRenderer.on('settings-changed', sub);
+    return () => ipcRenderer.removeListener('settings-changed', sub);
   },
   saveExtractedAccent: (accent) => ipcRenderer.send('save-extracted-accent', accent),
   onExtractedAccentSync: (callback) => {
@@ -95,17 +98,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
   minimizeSettingsWindow: () => ipcRenderer.invoke('minimize-settings'),
   getDockDimensions: () => ipcRenderer.invoke('get-dock-dimensions'),
   openSpotifyApp: () => ipcRenderer.invoke('open-spotify-app'),
+  openPlatformApp: (platformId) => ipcRenderer.invoke('open-platform-app', platformId),
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
 
-  // Windows System Master Audio Volume APIs
+  // Windows System Master Audio & Per-App WASAPI Volume APIs
   getSystemVolume: () => ipcRenderer.invoke('get-system-volume'),
   setSystemVolume: (volume) => ipcRenderer.invoke('set-system-volume', volume),
   setSystemMute: (isMuted) => ipcRenderer.invoke('set-system-mute', isMuted),
-  getSpotifyVolume: () => ipcRenderer.invoke('get-spotify-volume'),
+  getAppVolume: () => ipcRenderer.invoke('get-app-volume'),
+  setAppVolume: (volume) => ipcRenderer.invoke('set-app-volume', volume),
+  onAppVolumeChanged: (callback) => {
+    const sub = (event, data) => callback(data);
+    ipcRenderer.on('app-volume-changed', sub);
+    return () => ipcRenderer.removeListener('app-volume-changed', sub);
+  },
+  // Transition aliases (zero Spotify Web API)
+  getSpotifyVolume: () => ipcRenderer.invoke('get-app-volume'),
+  spotifySetVolume: (volume) => ipcRenderer.invoke('set-app-volume', volume),
   onSpotifyVolumeChanged: (callback) => {
     const sub = (event, data) => callback(data);
-    ipcRenderer.on('spotify-volume-changed', sub);
-    return () => ipcRenderer.removeListener('spotify-volume-changed', sub);
+    ipcRenderer.on('app-volume-changed', sub);
+    return () => ipcRenderer.removeListener('app-volume-changed', sub);
   },
   onSystemVolumeChanged: (callback) => {
     const sub = (event, data) => callback(data);

@@ -5,11 +5,9 @@ const DEFAULT_CLIENT_ID = '1565344513881411667'; // ksync Discord Application ID
 const DEFAULT_PUBLIC_KEY = '830403cc06e95f9d1cd3ef64cb4e1eac37327e5a819b6aeca518cc020e8528f7';
 const KSYNC_ICON_URL = 'https://cdn.discordapp.com/app-icons/1565344513881411667/2bbdab2f3f952153b750582c3abb1b79.png';
 
-let SpotifyAPI = null;
-let config = null;
+let CatalogService = null;
 try {
-  SpotifyAPI = require('./SpotifyAPI.js');
-  config = require('../../config.js');
+  CatalogService = require('./CatalogService.js');
 } catch (_) {}
 
 const OPCODES = {
@@ -54,6 +52,7 @@ class DiscordRPCService {
     if (!title) {
       return {
         albumArt: null,
+        releaseUrl: null,
         spotifyUrl: 'https://open.spotify.com',
         album: album || null,
         trackId: null,
@@ -61,47 +60,34 @@ class DiscordRPCService {
     }
 
     const hasHttpArt = currentArt && typeof currentArt === 'string' && currentArt.startsWith('http');
-    const hasRealId = trackId && typeof trackId === 'string' && !trackId.startsWith('smtc-');
-
-    if (hasHttpArt && hasRealId) {
-      return {
-        albumArt: currentArt,
-        spotifyUrl: `https://open.spotify.com/track/${trackId}`,
-        album: album || null,
-        trackId,
-      };
-    }
+    const searchUrl = `https://open.spotify.com/search/${encodeURIComponent(`${title} ${artist || ''}`.trim())}`;
 
     const cacheKey = `${(title || '').toLowerCase().trim()}:::${(artist || '').toLowerCase().trim()}`;
     if (this.trackCache.has(cacheKey)) {
       return this.trackCache.get(cacheKey);
     }
 
-    // Strategy 1: Search via Spotify Web API Client Credentials
-    if (SpotifyAPI && config && config.spotify) {
+    // Strategy 1: Zero-auth public CatalogService (Deezer + iTunes with TTL cache)
+    if (CatalogService && typeof CatalogService.resolveTrackMetadata === 'function') {
       try {
-        const cleanTitle = (title || '')
-          .replace(/\s*[\(\[](feat|ft|with|remaster|mix|version|deluxe|bonus|radio|edit|live).*?[\)\]]/gi, '')
-          .trim();
-        const primaryArtist = (artist || '').split(/[,&]/)[0].trim();
-        const query = `${cleanTitle} ${primaryArtist}`.trim();
-
-        const track = await SpotifyAPI.searchTrack(config.spotify, query);
-        if (track) {
-          const res = {
-            albumArt: track.album?.images?.[0]?.url || (hasHttpArt ? currentArt : null),
-            spotifyUrl: track.external_urls?.spotify || (track.id ? `https://open.spotify.com/track/${track.id}` : null),
-            album: track.album?.name || album,
-            trackId: track.id || null,
-            title: track.name || title,
+        const meta = await CatalogService.resolveTrackMetadata(title, artist, album);
+        if (meta && (meta.albumArt || meta.releaseUrl)) {
+          const resObj = {
+            albumArt: meta.albumArt || (hasHttpArt ? currentArt : null),
+            releaseUrl: meta.releaseUrl || null,
+            spotifyUrl: searchUrl,
+            album: meta.album || album || null,
+            trackId: null,
           };
-          this.trackCache.set(cacheKey, res);
-          return res;
+          if (resObj.albumArt) {
+            this.trackCache.set(cacheKey, resObj);
+            return resObj;
+          }
         }
       } catch (_) {}
     }
 
-    // Strategy 2: Multi-Storefront Apple Music / iTunes Search
+    // Strategy 2: Multi-Storefront Apple Music / iTunes Search fallback
     try {
       const cleanTitle = (title || '')
         .replace(/\s*[\(\[](feat|ft|with|remaster|mix|version|deluxe|bonus|radio|edit|live).*?[\)\]]/gi, '')
@@ -126,7 +112,8 @@ class DiscordRPCService {
               const highRes = raw.replace('100x100bb', '600x600bb');
               const resObj = {
                 albumArt: highRes,
-                spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(title + ' ' + (artist || ''))}`,
+                releaseUrl: hit?.trackViewUrl || hit?.collectionViewUrl || null,
+                spotifyUrl: searchUrl,
                 album: hit?.collectionName || album,
                 trackId: null,
               };
@@ -138,7 +125,7 @@ class DiscordRPCService {
       }
     } catch (_) {}
 
-    // Strategy 3: Deezer public music catalog search (universal, fast, no auth)
+    // Strategy 3: Deezer public music catalog search fallback (universal, fast, no auth)
     try {
       const cleanTitle = (title || '')
         .replace(/\s*[\(\[](feat|ft|with|remaster|mix|version|deluxe|bonus|radio|edit|live).*?[\)\]]/gi, '')
@@ -153,7 +140,8 @@ class DiscordRPCService {
         if (cover) {
           const resObj = {
             albumArt: cover,
-            spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(title + ' ' + (artist || ''))}`,
+            releaseUrl: hit?.link || null,
+            spotifyUrl: searchUrl,
             album: hit?.album?.title || album,
             trackId: null,
           };
@@ -166,7 +154,8 @@ class DiscordRPCService {
     // Fallback: Default search URL and provided HTTP art
     const fallback = {
       albumArt: hasHttpArt ? currentArt : null,
-      spotifyUrl: `https://open.spotify.com/search/${encodeURIComponent(title + ' ' + (artist || ''))}`,
+      releaseUrl: null,
+      spotifyUrl: searchUrl,
       album,
       trackId: null,
     };
@@ -372,39 +361,75 @@ class DiscordRPCService {
       positionMs,
       isPlaying,
       trackId,
+      platform,
+      appName,
     } = data;
 
     const cacheKey = `${(title || '').toLowerCase().trim()}:::${(artist || '').toLowerCase().trim()}`;
     const meta = resolvedMeta || this.trackCache.get(cacheKey) || {};
 
+    const activePlatform = (platform || 'spotify').toLowerCase();
+    const displayPlatformName = appName || (activePlatform === 'ytmusic' ? 'YouTube Music' : activePlatform === 'applemusic' ? 'Apple Music' : activePlatform === 'tidal' ? 'TIDAL' : activePlatform === 'deezer' ? 'Deezer' : activePlatform === 'soundcloud' ? 'SoundCloud' : activePlatform === 'amazonmusic' ? 'Amazon Music' : activePlatform === 'youtube' ? 'YouTube' : 'Spotify');
+
     const liveArtUrl = meta.albumArt || (albumArt && typeof albumArt === 'string' && albumArt.startsWith('http') ? albumArt : null);
-    const spotifyUrl = meta.spotifyUrl || (trackId && !trackId.startsWith('smtc-') ? `https://open.spotify.com/track/${trackId}` : `https://open.spotify.com/search/${encodeURIComponent(title + ' ' + (artist || ''))}`);
+    const queryStr = encodeURIComponent(`${title || ''} ${artist || ''}`.trim());
+    const spotifyUrl = meta.spotifyUrl || `https://open.spotify.com/search/${queryStr}`;
+
+    let listenUrl = spotifyUrl;
+    let listenLabel = this.partySync ? '🎧 Listen Along on Spotify' : 'Listen on Spotify';
+    if (activePlatform === 'ytmusic') {
+      listenUrl = `https://music.youtube.com/search?q=${queryStr}`;
+      listenLabel = 'Listen on YouTube Music';
+    } else if (activePlatform === 'applemusic') {
+      listenUrl = `https://music.apple.com/search?term=${queryStr}`;
+      listenLabel = 'Listen on Apple Music';
+    } else if (activePlatform === 'tidal') {
+      listenUrl = `https://listen.tidal.com/search?q=${queryStr}`;
+      listenLabel = 'Listen on TIDAL';
+    } else if (activePlatform === 'deezer') {
+      listenUrl = `https://www.deezer.com/search/${queryStr}`;
+      listenLabel = 'Listen on Deezer';
+    } else if (activePlatform === 'soundcloud') {
+      listenUrl = `https://soundcloud.com/search?q=${queryStr}`;
+      listenLabel = 'Listen on SoundCloud';
+    } else if (activePlatform === 'amazonmusic') {
+      listenUrl = `https://music.amazon.com/search/${queryStr}`;
+      listenLabel = 'Listen on Amazon Music';
+    } else if (activePlatform === 'youtube') {
+      listenUrl = `https://www.youtube.com/results?search_query=${queryStr}`;
+      listenLabel = 'Watch on YouTube';
+    } else if (activePlatform === 'browser' || activePlatform === 'local') {
+      listenUrl = (meta.releaseUrl && meta.releaseUrl.startsWith('http')) ? meta.releaseUrl : `https://music.youtube.com/search?q=${queryStr}`;
+      listenLabel = `Playing on ${displayPlatformName}`.slice(0, 32);
+    }
+
     const displayAlbum = meta.album || album;
 
     const durStr = this.formatMs(durationMs);
     const largeHoverText = [displayAlbum || title, durStr].filter(Boolean).join(' • ');
+    const statusSmallText = isPlaying ? `Playing on ${displayPlatformName} · ksync` : `${displayPlatformName} • Paused`;
 
     const activity = {
       type: 2, // 2 = "Listening to Ksync"
       details: (title || 'Unknown Track').slice(0, 128),
-      state: (artist ? `by ${artist}` : 'ksync').slice(0, 128),
+      state: (artist ? `by ${artist}` : displayPlatformName).slice(0, 128),
       assets: liveArtUrl
         ? {
             large_image: liveArtUrl,
             large_text: largeHoverText.slice(0, 128),
             small_image: KSYNC_ICON_URL,
-            small_text: isPlaying ? 'Listening on Ksync' : 'Ksync • Paused',
+            small_text: statusSmallText.slice(0, 128),
           }
         : {
             large_image: KSYNC_ICON_URL,
             large_text: (displayAlbum || title || 'ksync').slice(0, 128),
             small_image: KSYNC_ICON_URL,
-            small_text: isPlaying ? 'Listening on Ksync' : 'Ksync • Paused',
+            small_text: statusSmallText.slice(0, 128),
           },
       instance: false,
     };
 
-    // Calculate dynamic track timestamps for live Spotify progress bar on Discord (only when playing)
+    // Calculate dynamic track timestamps for live progress bar on Discord (only when playing)
     if (isPlaying && durationMs && durationMs > 0) {
       const now = Date.now();
       const pos = Math.max(0, positionMs || 0);
@@ -418,11 +443,10 @@ class DiscordRPCService {
 
     // Action buttons (up to 2 allowed by Discord).
     // Note: Discord RPC strictly forbids sending 'party' and 'buttons' together (they are mutually exclusive).
-    // We prioritize interactive action buttons so users and friends can jump to Spotify and get ksync.
     activity.buttons = [
       {
-        label: this.partySync ? '🎧 Listen Along on Spotify' : 'Listen on Spotify',
-        url: spotifyUrl,
+        label: listenLabel.slice(0, 32),
+        url: listenUrl,
       },
       {
         label: 'Get ksync',

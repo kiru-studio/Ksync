@@ -59,7 +59,6 @@ const MarqueeText = ({
     <div
       ref={containerRef}
       className={`marquee-wrapper ${isOverflowing ? 'marquee-mask' : ''} ${className ? `${className}-wrap` : ''}`}
-      title={text}
     >
       <div
         className={`marquee-track ${isOverflowing ? 'rolling' : 'static'}`}

@@ -1,5 +1,6 @@
 import React from 'react';
 import AudioPlayer from './ui/audio-player';
+import { getPlatformMeta } from '../utils/platforms';
 
 const FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&auto=format&fit=crop&q=80';
 
@@ -30,13 +31,21 @@ export default function SquareDynamicIsland({
 }) {
   const albumArt = currentTrack?.albumArt || FALLBACK_ARTWORK;
   const queueItems = Array.isArray(queue) ? queue : queue?.items || [];
+  const platformMeta = getPlatformMeta(currentTrack?.platform, currentTrack?.appName);
+
+  const handleToggleRepeat = () => {
+    if (!onRepeat) return;
+    if (repeatState === 'off') onRepeat('context');
+    else if (repeatState === 'context') onRepeat('track');
+    else onRepeat('off');
+  };
 
   return (
     <div className="square-dynamic-island-root relative w-full h-full max-h-[220px] flex items-center justify-center select-none">
       <AudioPlayer
         artworkUrl={albumArt}
         title={currentTrack?.title || 'No Track Playing'}
-        subtitle={currentTrack?.artist || (currentTrack?.album ? `${currentTrack.album}` : 'Spotify / SMTC')}
+        subtitle={currentTrack?.artist || (currentTrack?.album ? `${currentTrack.album}` : `${platformMeta.displayName} / SMTC`)}
         currentTime={progress || 0}
         duration={duration || 180}
         isPlaying={isPlaying}
@@ -46,6 +55,10 @@ export default function SquareDynamicIsland({
         islandShape={islandShape}
         shuffleState={shuffleState}
         repeatState={repeatState}
+        canShuffle={!!currentTrack?.canShuffle}
+        canRepeat={!!currentTrack?.canRepeat}
+        canSeek={currentTrack?.canSeek !== false}
+        appName={platformMeta.displayName}
         lyrics={lyrics}
         currentLyricIndex={currentLyricIndex}
         queue={queueItems}
@@ -53,8 +66,8 @@ export default function SquareDynamicIsland({
         onToggle={onPlayPause}
         onPrevious={() => onSkip && onSkip('previous')}
         onNext={() => onSkip && onSkip('next')}
-        onShuffle={onShuffle}
-        onRepeat={onRepeat}
+        onShuffle={() => onShuffle && onShuffle(!shuffleState)}
+        onRepeat={handleToggleRepeat}
         onPlayTrack={onPlayTrack}
         onVolumeChange={onVolumeChange}
         onSystemVolumeChange={onSystemVolumeChange}

@@ -1,7 +1,7 @@
 {
   "name": "ksync",
-  "version": "2.5.4",
-  "description": "A Spotify dock with auto-hide and lyrics display",
+  "version": "2.6.0",
+  "description": "A zero-auth multi-platform music dock with auto-hide, synced lyrics, CoreAudio routing, and native Windows SMTC controls",
   "main": "main.js",
   "scripts": {
     "start": "node scripts/patch-electron.js && electron .",
@@ -20,11 +20,13 @@
     "url": "https://github.com/kiru-studio/Ksync.git"
   },
   "keywords": [
-    "spotify",
+    "music",
     "dock",
+    "spotify",
+    "youtube-music",
+    "smtc",
     "widget",
-    "lyrics",
-    "music"
+    "lyrics"
   ],
   "author": "kiru studio",
   "license": "MIT",

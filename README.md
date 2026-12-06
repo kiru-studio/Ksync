@@ -4,7 +4,7 @@
 
 # ksync
 
-**A sleek, auto-hiding Spotify desktop dock with dynamic audio visualizer, synced lyrics, and native media controls for Windows.**
+**A sleek, auto-hiding multi-platform music dock for Windows with zero-auth playback controls, dynamic audio visualizer, synced lyrics, and CoreAudio output routing.**
 
 [![Release](https://img.shields.io/github/v/release/kiru-studio/Ksync?style=flat-square&color=1DB954&label=release)](https://github.com/kiru-studio/Ksync/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square)](https://github.com/kiru-studio/Ksync/releases)
@@ -22,8 +22,8 @@ Get the latest release for **Windows 10 / 11 (64-bit)**:
 
 | Edition | Direct Download | Notes |
 | :--- | :--- | :--- |
-| **Installer** | [**`ksync-Setup-2.5.4.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.5.4/ksync-Setup-2.5.4.exe) | Recommended. NSIS installer with auto-update support & Start menu integration. |
-| **Portable** | [**`ksync-2.5.4.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.5.4/ksync-2.5.4.exe) | Single standalone executable. Run anywhere without installing. |
+| **Installer** | [**`ksync-Setup-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-Setup-2.6.0.exe) | Recommended. NSIS installer with auto-update support & Start menu integration. |
+| **Portable** | [**`ksync-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-2.6.0.exe) | Single standalone executable. Run anywhere without installing. |
 
 > Check the [GitHub Releases](https://github.com/kiru-studio/Ksync/releases) page for release notes and cryptographic checksums (`SHA256SUMS.txt`).
 
@@ -31,13 +31,14 @@ Get the latest release for **Windows 10 / 11 (64-bit)**:
 
 ## ✨ Features
 
-- **Smart Auto-Hide Dock** — Slides smoothly into view when your cursor approaches the screen edge. Supports both **Top Dock** and **Vertical Sidebar** orientations.
-- **Dynamic BPM Audio Visualizer** — Real-time reactive circular spectrum that pulses and animates in sync with song tempo, amplitude, and playback status.
-- **Interactive Vinyl Art** — Click album artwork to toggle between classic cover art and an authentic rotating vinyl disc.
-- **Synced Karaoke Lyrics** — Multi-provider real-time synchronized lyrics with responsive line wrapping and automatic scrolling.
-- **Native Windows SMTC Bridge** — Built-in .NET 10 System Media Transport Controls sidecar enabling instant playback controls (Play, Pause, Skip, Seek) for **both Spotify Free and Premium** users.
-- **Discord Rich Presence** — Broadcast your active playback, album art, and track details to your Discord profile.
-- **Low Footprint** — System tray integration with negligible idle CPU and RAM usage when hidden.
+- **Zero-Auth Multi-Platform Engine** — Control playback natively across **Spotify**, **YouTube Music** (Desktop, Pear/YTMDesktop, Chrome/Edge PWA & Web), **Apple Music**, **TIDAL**, **Deezer**, **SoundCloud**, **Amazon Music**, and local media players (**VLC**, **MusicBee**, **foobar2000**, **Plexamp**, **AIMP**) with **zero login, zero API keys, and zero rate limits**.
+- **Native Windows SMTC & CoreAudio Bridge** — Built-in .NET 10 sidecar (`smtc-bridge`) providing instant Play, Pause, Skip, Seek, Shuffle & Repeat controls, per-app WASAPI session volume, and live **Windows CoreAudio Output Device Switching** (Speakers, Headphones, Bluetooth, HDMI).
+- **Public Catalog Queue & Persistent Local Favorites** — Merges live per-platform Session History with zero-auth Deezer & iTunes album/artist tracklists, plus a persistent local Favorites library (`ksync-favorites.json`) with built-in search.
+- **Smart Auto-Hide Dock, Sidebar & Dynamic Island** — Slides smoothly into view when your cursor approaches the screen edge across single or multi-monitor setups, with **Top Bar**, **Left/Right Sidebar**, and **Floating Dynamic Island** orientations.
+- **Dynamic BPM Audio Visualizer & Interactive Vinyl Art** — Real-time reactive circular spectrum that pulses in sync with track cadence and playback status, with 1-click toggle between cover art and rotating vinyl.
+- **Synced Karaoke Lyrics** — Multi-layer synchronized lyrics via LRCLIB with responsive wrapping, customizable typography/glow, and automatic scrolling.
+- **Multi-Platform Discord Rich Presence** — Broadcasts active playback, high-resolution public catalog artwork, and platform links to your Discord profile.
+- **Low Footprint** — System tray integration with Zero-Wake Deep Sleep when idle.
 
 ---
 
@@ -45,8 +46,8 @@ Get the latest release for **Windows 10 / 11 (64-bit)**:
 
 ### Prerequisites
 - [Node.js](https://nodejs.org/) (v18 or higher)
-- [.NET SDK 10.0](https://dotnet.microsoft.com/) (to compile the SMTC native sidecar)
-- Spotify Desktop app running on Windows
+- [.NET SDK 10.0](https://dotnet.microsoft.com/) (to compile the SMTC & CoreAudio native sidecar)
+- Any supported Windows media app or browser player (Spotify, YouTube Music, Apple Music, TIDAL, Deezer, SoundCloud, VLC, etc.)
 
 ### Installation & Development
 
@@ -79,8 +80,8 @@ Ksync/
 ├── assets/         # App icons, tray icons, and visual assets
 ├── build/          # Windows installer configuration, scripts & icon files
 ├── scripts/        # Build automation, icon generation & packaging utilities
-├── smtc-bridge/    # C# / .NET 10 native Windows SMTC sidecar
-├── src/            # React frontend (components, contexts, services)
+├── smtc-bridge/    # C# / .NET 10 native Windows SMTC & CoreAudio/WASAPI sidecar
+├── src/            # React frontend (components, contexts, services, stores)
 ├── config.js       # App configuration & runtime defaults
 ├── dev-app-update.yml # Local auto-updater manifest
 ├── main.js         # Electron main process & native IPC channels

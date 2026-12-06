@@ -12,13 +12,20 @@ import {
   Volume2,
   VolumeX,
   Monitor,
+  Headphones,
+  Speaker,
+  Tv,
+  Bluetooth,
+  Check,
   Music,
   Sparkles,
-  LogIn,
+  Search,
+  X,
 } from 'lucide-react';
 import MarqueeText from './MarqueeText';
-import SpotifyService from '../services/SpotifyService';
+import MediaService from '../services/SpotifyService';
 import CircularAudioVisualizer from './CircularAudioVisualizer';
+import { getPlatformMeta } from '../utils/platforms';
 
 const WAVE_BARS = [
   30, 42, 60, 80, 50, 38, 70, 95, 82, 58, 44, 76, 92, 100, 72, 48, 64, 88, 96,
@@ -85,7 +92,7 @@ export default function SidebarDock({
   lyrics = [],
   currentLyricIndex = -1,
   queue = null,
-  isAuthenticated = false,
+  favorites = [],
   onPlayPause,
   onSkip,
   onVolumeChange,
@@ -97,7 +104,7 @@ export default function SidebarDock({
   onDeviceChange,
   onSeek,
   onPlayTrack,
-  onLogin,
+  onToggleFavorite,
   onHideDock,
 }) {
   // Global System Volume state (matching top dock lyrics-volume-pill)
@@ -292,15 +299,28 @@ export default function SidebarDock({
   const [showRemaining, setShowRemaining] = useState(false);
   const [isLiked, setIsLiked] = useState(false);
   const [trackBpm, setTrackBpm] = useState(120);
+  const [queueTab, setQueueTab] = useState('queue'); // 'queue' | 'favorites'
+  const [favQuery, setFavQuery] = useState('');
+  const [isFavSearchFocused, setIsFavSearchFocused] = useState(false);
+  const deviceMenuRef = useRef(null);
 
-  // Dynamic Song BPM tracking (from Spotify audio features or timed lyrics cadence)
+  useEffect(() => {
+    if (!showDevices) return;
+    const handleOutside = (e) => {
+      if (deviceMenuRef.current && !deviceMenuRef.current.contains(e.target)) {
+        setShowDevices(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    return () => window.removeEventListener('pointerdown', handleOutside);
+  }, [showDevices]);
+
+  // Dynamic Song BPM tracking (from track metadata, timed lyrics cadence, or deterministic hash)
   useEffect(() => {
     if (!currentTrack) {
       setTrackBpm(120);
       return;
     }
-
-    let isMounted = true;
 
     // 1. Direct track properties if already populated
     if (typeof currentTrack.tempo === 'number' && currentTrack.tempo > 40) {
@@ -312,18 +332,7 @@ export default function SidebarDock({
       return;
     }
 
-    // 2. Fetch official audio features via Spotify Web API
-    SpotifyService.getAudioFeatures({
-      trackId: currentTrack.id,
-      title: currentTrack.title,
-      artist: currentTrack.artist,
-    }).then((features) => {
-      if (isMounted && features && typeof features.tempo === 'number' && features.tempo > 40) {
-        setTrackBpm(Math.round(features.tempo));
-      }
-    }).catch(() => {});
-
-    // 3. Estimate rhythm cadence from synchronized lyrics timestamps
+    // 2. Estimate rhythm cadence from synchronized lyrics timestamps
     if (Array.isArray(lyrics) && lyrics.length >= 4) {
       const intervals = [];
       for (let i = 0; i < lyrics.length - 1; i++) {
@@ -341,7 +350,7 @@ export default function SidebarDock({
       }
     }
 
-    // 4. Deterministic fallback seeded by track title and artist
+    // 3. Deterministic fallback seeded by track title and artist
     let hash = 0;
     const str = `${currentTrack.title || ''} ${currentTrack.artist || ''}`;
     for (let i = 0; i < str.length; i++) {
@@ -349,17 +358,29 @@ export default function SidebarDock({
       hash |= 0;
     }
     setTrackBpm(95 + (Math.abs(hash) % 45));
-
-    return () => {
-      isMounted = false;
-    };
-  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, lyrics?.length]);
+  }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.tempo, currentTrack?.bpm, lyrics?.length]);
 
   const deviceList = useMemo(() => (Array.isArray(devices) ? devices : []), [devices]);
   const currentDevice = useMemo(
-    () => deviceList.find((d) => d.id === currentDeviceId) || deviceList.find((d) => d.is_active),
+    () => deviceList.find((d) => d.isDefault || d.id === currentDeviceId) || deviceList[0],
     [deviceList, currentDeviceId]
   );
+
+  const getAudioDeviceIcon = (type) => {
+    switch ((type || '').toLowerCase()) {
+      case 'headphones':
+        return Headphones;
+      case 'bluetooth':
+        return Bluetooth;
+      case 'tv':
+        return Tv;
+      case 'speaker':
+        return Speaker;
+      default:
+        return Monitor;
+    }
+  };
+  const ActiveDeviceIcon = getAudioDeviceIcon(currentDevice?.type);
 
   // Queue hover drawer state
   const [isQueueHovered, setIsQueueHovered] = useState(false);
@@ -531,68 +552,81 @@ export default function SidebarDock({
   const isEffectiveSysMuted = isSysMuted || displaySysVolume === 0;
   const SysVolumeIcon = isEffectiveSysMuted ? VolumeX : displaySysVolume < 50 ? Volume1 : Volume2;
 
-  // Synchronize Like / Heart status with Spotify & localStorage
+  // Synchronize Like / Heart status with persistent local Favorites IPC across all platforms
   useEffect(() => {
+    let active = true;
     if (!currentTrack || !currentTrack.title) {
       setIsLiked(false);
       return;
     }
 
-    const trackKey = `${(currentTrack.title || '').toLowerCase().trim()}:::${(currentTrack.artist || '').toLowerCase().trim()}`;
-    try {
-      const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-      if (typeof local[trackKey] === 'boolean') {
-        setIsLiked(local[trackKey]);
-      }
-    } catch (_) { }
+    const syncFavorite = () => {
+      MediaService.isFavorite({
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+      }).then((liked) => {
+        if (active) setIsLiked(!!liked);
+      }).catch(() => {});
+    };
 
-    SpotifyService.checkSavedTracks({
-      trackId: currentTrack.id,
-      title: currentTrack.title,
-      artist: currentTrack.artist,
-    }).then((saved) => {
-      if (typeof saved === 'boolean') {
-        setIsLiked(saved);
-        try {
-          const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-          local[trackKey] = saved;
-          localStorage.setItem('ksync_liked_tracks', JSON.stringify(local));
-        } catch (_) { }
-      }
-    }).catch(() => { });
+    syncFavorite();
+    const unsub = MediaService.onFavoritesChanged(() => {
+      syncFavorite();
+    });
+
+    return () => {
+      active = false;
+      if (typeof unsub === 'function') unsub();
+    };
   }, [currentTrack?.id, currentTrack?.title, currentTrack?.artist]);
 
   const handleToggleLike = async () => {
-    if (!currentTrack) return;
+    if (!currentTrack || !currentTrack.title) return;
     const nextState = !isLiked;
     setIsLiked(nextState);
 
-    const trackKey = `${(currentTrack.title || '').toLowerCase().trim()}:::${(currentTrack.artist || '').toLowerCase().trim()}`;
-    try {
-      const local = JSON.parse(localStorage.getItem('ksync_liked_tracks') || '{}');
-      local[trackKey] = nextState;
-      localStorage.setItem('ksync_liked_tracks', JSON.stringify(local));
-    } catch (_) { }
+    const payload = {
+      title: currentTrack.title,
+      artist: currentTrack.artist,
+      album: currentTrack.album,
+      albumArt: currentTrack.albumArt,
+      duration_ms: currentTrack.durationMs || currentTrack.duration_ms || (duration ? Math.round(duration * 1000) : 0),
+      platform: currentTrack.platform,
+      appName: currentTrack.appName,
+      sourceUrl: currentTrack.sourceUrl || null,
+    };
 
     try {
-      await SpotifyService.toggleSaveTrack({
-        trackId: currentTrack.id,
-        title: currentTrack.title,
-        artist: currentTrack.artist,
-        shouldSave: nextState,
-      });
+      const res = onToggleFavorite
+        ? await onToggleFavorite(payload, nextState)
+        : await MediaService.toggleFavorite(payload, nextState);
+      if (res && typeof res.isFavorite === 'boolean') {
+        setIsLiked(res.isFavorite);
+      }
     } catch (err) {
       console.warn('[SidebarDock] Failed to toggle like:', err);
     }
   };
 
-  // Queue item resolution
+  // Queue & Favorites item resolution
   const queueItems = useMemo(() => {
     if (!queue) return [];
     if (Array.isArray(queue)) return queue;
     if (Array.isArray(queue.items)) return queue.items;
     return [];
   }, [queue]);
+
+  const favList = useMemo(() => (Array.isArray(favorites) ? favorites : []), [favorites]);
+  const filteredFavorites = useMemo(() => {
+    const q = favQuery.trim().toLowerCase();
+    if (!q) return favList;
+    return favList.filter((f) => {
+      const t = (f.title || '').toLowerCase();
+      const a = (f.artist || '').toLowerCase();
+      const al = (f.album || '').toLowerCase();
+      return t.includes(q) || a.includes(q) || al.includes(q);
+    });
+  }, [favList, favQuery]);
 
   const currentIndexInQueue = useMemo(() => {
     if (!queueItems.length || !currentTrack) return -1;
@@ -620,6 +654,7 @@ export default function SidebarDock({
   };
 
   const handleQueueMouseLeave = () => {
+    if (isFavSearchFocused) return;
     if (queueLeaveTimerRef.current) clearTimeout(queueLeaveTimerRef.current);
     queueLeaveTimerRef.current = setTimeout(() => {
       setIsQueueHovered(false);
@@ -735,6 +770,13 @@ export default function SidebarDock({
     else onRepeat('off');
   };
 
+  const platformMeta = useMemo(
+    () => getPlatformMeta(currentTrack?.platform, currentTrack?.appName),
+    [currentTrack?.platform, currentTrack?.appName]
+  );
+  const canShuffle = !!currentTrack?.canShuffle;
+  const canRepeat = !!currentTrack?.canRepeat;
+
   // Context Header Titles (matches mock: "Playing from Playlist" / "Avalin kural")
   const { contextSubText, contextMainText } = useMemo(() => {
     const raw =
@@ -758,14 +800,14 @@ export default function SidebarDock({
     if (currentTrack?.album) {
       return { contextSubText: 'Playing from Album', contextMainText: currentTrack.album };
     }
-    return { contextSubText: 'Playing from', contextMainText: 'Spotify' };
-  }, [currentTrack?.contextTitle, queue?.source, queue?.rawSource, queue?.meta?.source, currentTrack?.album]);
+    return { contextSubText: 'Playing from', contextMainText: platformMeta.displayName };
+  }, [currentTrack?.contextTitle, queue?.source, queue?.rawSource, queue?.meta?.source, currentTrack?.album, platformMeta.displayName]);
 
   return (
     <div className="sidebar-dock-root">
       {/* 1. TOP HEADER: Centered Playing from Playlist / Album Context */}
       <div className="sidebar-top-bar">
-        <div className="sidebar-context-group" title={`${contextSubText}: ${contextMainText}`}>
+        <div className="sidebar-context-group">
           <span className="sidebar-context-sub">{contextSubText}</span>
           <span className="sidebar-context-main">{contextMainText}</span>
         </div>
@@ -779,7 +821,8 @@ export default function SidebarDock({
             isPlaying={isPlaying}
             progress={progress}
             bpm={trackBpm}
-            discRadius={137.5}
+            discRadius={122}
+            size={308}
           />
         )}
 
@@ -788,7 +831,7 @@ export default function SidebarDock({
           onClick={toggleCircleArt}
           role="button"
           tabIndex={0}
-          title={isCircleArt ? 'Click to switch to standard album art' : 'Click to switch to rotating circular vinyl art'}
+          aria-label={isCircleArt ? 'Switch to standard album art' : 'Switch to rotating circular vinyl art'}
         >
           {/* Propagating Harmonic Wave Ripples */}
           {isCircleArt ? (
@@ -840,7 +883,6 @@ export default function SidebarDock({
             triggerGlobalVolInteraction();
             handleGlobalWheel(e);
           }}
-          title={`System Volume: ${displaySysVolume}%${isEffectiveSysMuted ? ' (Muted)' : ''} (Click, drag, or scroll to adjust)`}
         >
           <button
             type="button"
@@ -849,7 +891,6 @@ export default function SidebarDock({
               triggerGlobalVolInteraction();
               toggleSystemMute(e);
             }}
-            title={isEffectiveSysMuted ? 'Unmute System' : 'Mute System'}
             aria-label="Toggle system mute"
             tabIndex={isGlobalVolExpanded ? 0 : -1}
           >
@@ -923,7 +964,6 @@ export default function SidebarDock({
                   onClick={() => {
                     if (isSeekable) onSeek(item.startTime);
                   }}
-                  title={isSeekable ? `Jump to ${formatTime(item.startTime)}` : item.text}
                   style={{
                     whiteSpace: 'normal',
                     wordBreak: 'break-word',
@@ -990,7 +1030,7 @@ export default function SidebarDock({
               gap={30}
             />
             <MarqueeText
-              text={currentTrack?.artist || 'Open Spotify to start playback'}
+              text={currentTrack?.artist || 'Play music on Spotify, YT Music, or any player'}
               className="sidebar-artist-text"
               speed={20}
               gap={24}
@@ -1003,8 +1043,7 @@ export default function SidebarDock({
               type="button"
               className={`sidebar-action-btn ${isLiked ? 'liked' : ''}`}
               onClick={handleToggleLike}
-              title={isLiked ? 'Remove from Your Library' : 'Save to Your Library'}
-              aria-label="Like"
+              aria-label={isLiked ? 'Remove from Favorites' : 'Save to Favorites'}
             >
               <Heart
                 size={18}
@@ -1013,40 +1052,46 @@ export default function SidebarDock({
               />
             </button>
 
-            {/* Device Picker */}
+            {/* Windows Audio Output Device Picker */}
             {deviceList.length > 0 && (
-              <div className="sidebar-device-anchor">
+              <div className="sidebar-device-anchor" ref={deviceMenuRef}>
                 <button
                   type="button"
                   className="sidebar-action-btn"
                   onClick={() => setShowDevices(!showDevices)}
-                  title={currentDevice ? `Playing on ${currentDevice.name}` : 'Select device'}
-                  aria-label="Devices"
+                  aria-label="Audio Output Devices"
                 >
-                  <Monitor size={18} />
+                  <ActiveDeviceIcon size={18} />
                 </button>
                 {showDevices && (
-                  <ul className="sidebar-device-dropdown">
-                    {deviceList.map((d) => (
-                      <li key={d.id}>
-                        <button
-                          type="button"
-                          className={d.id === currentDeviceId ? 'active' : ''}
-                          onClick={() => {
-                            if (onDeviceChange) onDeviceChange(d.id);
-                            setShowDevices(false);
-                          }}
-                        >
-                          {d.name}
-                        </button>
-                      </li>
-                    ))}
+                  <ul className="sidebar-device-dropdown audio-device-dropdown">
+                    <li className="device-dropdown-header">Windows Audio Output</li>
+                    {deviceList.map((d) => {
+                      const isCur = !!(d.isDefault || d.id === currentDeviceId);
+                      const DevIcon = getAudioDeviceIcon(d.type);
+                      return (
+                        <li key={d.id}>
+                          <button
+                            type="button"
+                            className={isCur ? 'active' : ''}
+                            onClick={() => {
+                              if (onDeviceChange) onDeviceChange(d.id);
+                              setShowDevices(false);
+                            }}
+                          >
+                            <DevIcon size={12} className="device-item-icon" />
+                            <span className="device-item-name">{d.name}</span>
+                            {isCur && <Check size={12} className="device-item-check" />}
+                          </button>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </div>
             )}
 
-            {/* Spotify In-App Volume Control */}
+            {/* Per-App WASAPI Volume Control */}
             <div
               className="sidebar-volume-wrap relative flex items-center"
               onMouseEnter={() => {
@@ -1063,8 +1108,7 @@ export default function SidebarDock({
                 className={`sidebar-action-btn ${isSpotifyMutedOrZero ? 'muted text-white/40' : ''}`}
                 onClick={toggleSpotifyMute}
                 onWheel={handleWheelSpotifyVolume}
-                title={isSpotifyMutedOrZero ? 'Unmute Spotify' : `Spotify Volume: ${localSpotifyVolume}% (Scroll to adjust, click to mute)`}
-                aria-label={isSpotifyMutedOrZero ? 'Unmute Spotify' : 'Mute Spotify'}
+                aria-label={isSpotifyMutedOrZero ? `Unmute ${platformMeta.displayName}` : `Mute ${platformMeta.displayName}`}
               >
                 {isSpotifyMutedOrZero ? (
                   <VolumeX size={18} />
@@ -1082,7 +1126,7 @@ export default function SidebarDock({
                 onWheel={handleWheelSpotifyVolume}
                 tabIndex={0}
                 role="slider"
-                aria-label="Spotify volume slider"
+                aria-label={`${platformMeta.displayName} volume slider`}
                 aria-valuenow={localSpotifyVolume}
                 aria-valuemin="0"
                 aria-valuemax="100"
@@ -1100,10 +1144,11 @@ export default function SidebarDock({
         <div className="sidebar-controls-container">
           <button
             type="button"
-            className={`sidebar-ctrl-btn ${shuffleState ? 'active' : ''}`}
-            onClick={() => onShuffle && onShuffle(!shuffleState)}
-            title={shuffleState ? 'Disable Shuffle' : 'Enable Shuffle'}
-            aria-label="Shuffle"
+            className={`sidebar-ctrl-btn ${canShuffle && shuffleState ? 'active' : ''}`}
+            disabled={!canShuffle}
+            style={!canShuffle ? { opacity: 0.32, cursor: 'not-allowed' } : undefined}
+            onClick={() => canShuffle && onShuffle && onShuffle(!shuffleState)}
+            aria-label={!canShuffle ? `Shuffle not supported by ${platformMeta.displayName}` : 'Shuffle'}
           >
             <Shuffle size={18} />
           </button>
@@ -1112,7 +1157,6 @@ export default function SidebarDock({
             type="button"
             className="sidebar-ctrl-btn"
             onClick={() => onSkip && onSkip('previous')}
-            title="Previous Track"
             aria-label="Previous"
           >
             <SkipBack size={22} fill="currentColor" />
@@ -1123,7 +1167,6 @@ export default function SidebarDock({
             type="button"
             className="sidebar-main-play-circle"
             onClick={onPlayPause}
-            title={isPlaying ? 'Pause' : 'Play'}
             aria-label={isPlaying ? 'Pause' : 'Play'}
           >
             {isPlaying ? (
@@ -1137,7 +1180,6 @@ export default function SidebarDock({
             type="button"
             className="sidebar-ctrl-btn"
             onClick={() => onSkip && onSkip('next')}
-            title="Next Track"
             aria-label="Next"
           >
             <SkipForward size={22} fill="currentColor" />
@@ -1145,12 +1187,13 @@ export default function SidebarDock({
 
           <button
             type="button"
-            className={`sidebar-ctrl-btn ${repeatState !== 'off' ? 'active' : ''}`}
-            onClick={cycleRepeat}
-            title={`Repeat: ${repeatState}`}
-            aria-label={`Repeat: ${repeatState}`}
+            className={`sidebar-ctrl-btn ${canRepeat && repeatState !== 'off' ? 'active' : ''}`}
+            disabled={!canRepeat}
+            style={!canRepeat ? { opacity: 0.32, cursor: 'not-allowed' } : undefined}
+            onClick={() => canRepeat && cycleRepeat()}
+            aria-label={!canRepeat ? `Repeat not supported by ${platformMeta.displayName}` : `Repeat: ${repeatState}`}
           >
-            {repeatState === 'track' ? <Repeat1 size={18} /> : <Repeat size={18} />}
+            {canRepeat && repeatState === 'track' ? <Repeat1 size={18} /> : <Repeat size={18} />}
           </button>
         </div>
 
@@ -1212,7 +1255,7 @@ export default function SidebarDock({
           <span
             className="sidebar-time-val time-toggle-btn shrink-0 font-mono text-[11px] tabular-nums text-white/50 hover:text-white transition-colors cursor-pointer border-none bg-transparent p-0 w-9 text-right select-none"
             onClick={() => setShowRemaining(!showRemaining)}
-            title={showRemaining ? 'Show total duration' : 'Show remaining time'}
+            aria-label={showRemaining ? 'Show total duration' : 'Show remaining time'}
           >
             {showRemaining ? `-${formatTime(remaining)}` : formatTime(duration)}
           </span>
@@ -1253,34 +1296,133 @@ export default function SidebarDock({
           </div>
         </div>
 
-        {/* Expanded Queue List (Reveals on hover) */}
+        {/* Expanded Queue / Favorites List (Reveals on hover) */}
         <div className="sidebar-queue-slideout">
           <div className="sidebar-queue-slideout-header">
-            <span className="queue-badge-title">Upcoming Queue ({queueItems.length})</span>
-            {!isAuthenticated && onLogin && (
-              <button type="button" className="sidebar-queue-login-pill" onClick={onLogin}>
-                <LogIn size={11} />
-                <span>Connect</span>
+            <div className="sidebar-queue-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={queueTab === 'queue'}
+                className={`sidebar-queue-tab-pill ${queueTab === 'queue' ? 'active' : ''}`}
+                onClick={() => setQueueTab('queue')}
+              >
+                <span>Up Next</span>
+                <span className="tab-count">{queueItems.length}</span>
               </button>
-            )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={queueTab === 'favorites'}
+                className={`sidebar-queue-tab-pill ${queueTab === 'favorites' ? 'active' : ''}`}
+                onClick={() => setQueueTab('favorites')}
+              >
+                <span>Favorites</span>
+                <span className="tab-count">{favList.length}</span>
+              </button>
+            </div>
           </div>
-          <div className="sidebar-queue-scroll-area">
-            {queueItems.length > 0 ? (
-              queueItems.map((item, idx) => {
-                const isCur = isTrackMatch(item, currentTrack);
-                const itemUri = item.uri || (item.id ? (item.id.startsWith('spotify:') ? item.id : `spotify:track:${item.id}`) : null);
-                let queueOffset = currentIndexInQueue >= 0 ? idx - currentIndexInQueue : idx + 1;
 
+          {queueTab === 'favorites' && favList.length > 0 && (
+            <div className="sidebar-fav-search-wrap">
+              <Search size={11} className="queue-fav-search-icon" />
+              <input
+                type="text"
+                className="queue-fav-search-input"
+                placeholder="Search favorites..."
+                value={favQuery}
+                onChange={(e) => setFavQuery(e.target.value)}
+                onFocus={() => setIsFavSearchFocused(true)}
+                onBlur={() => setIsFavSearchFocused(false)}
+                onKeyDown={(e) => e.stopPropagation()}
+                aria-label="Search favorites"
+              />
+              {favQuery && (
+                <button
+                  type="button"
+                  className="queue-fav-search-clear"
+                  onClick={() => setFavQuery('')}
+                  aria-label="Clear search"
+                >
+                  <X size={10} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="sidebar-queue-scroll-area" onWheel={(e) => e.stopPropagation()}>
+            {queueTab === 'queue' ? (
+              queueItems.length > 0 ? (
+                queueItems.map((item, idx) => {
+                  const isCur = !!item.isCurrent || isTrackMatch(item, currentTrack);
+                  const itemRef = item.uri || item.sourceUrl || item.id || null;
+                  let queueOffset = isCur ? 0 : (currentIndexInQueue >= 0 ? idx - currentIndexInQueue : idx + 1);
+                  if (!isCur && queueOffset === 0) queueOffset = 1;
+
+                  return (
+                    <div
+                      key={item.id || item.uri || idx}
+                      className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''}`}
+                      onClick={() => onPlayTrack && onPlayTrack(itemRef, queueOffset, item, queue?.meta?.contextUri)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onPlayTrack && onPlayTrack(itemRef, queueOffset, item, queue?.meta?.contextUri);
+                        }
+                      }}
+                    >
+                      <img
+                        src={item.albumArt || '/default-album-art.png'}
+                        alt=""
+                        className="sidebar-queue-item-art"
+                        onError={(e) => {
+                          e.currentTarget.src = '/default-album-art.png';
+                        }}
+                      />
+                      <div className="sidebar-queue-item-meta">
+                        <div className="queue-item-title">{item.title || 'Unknown Title'}</div>
+                        <div className="queue-item-artist">
+                          {item.artist || 'Unknown Artist'}
+                          {item.isHistory && !isCur ? ' · Played' : ''}
+                        </div>
+                      </div>
+                      <span className="queue-item-time">
+                        {formatDuration(item.duration_ms || item.durationMs || item.duration)}
+                      </span>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="sidebar-queue-none">
+                  <span>
+                    {currentTrack?.title
+                      ? `History & related tracks for ${platformMeta.displayName}`
+                      : 'Play a track to see history & related songs'}
+                  </span>
+                </div>
+              )
+            ) : filteredFavorites.length > 0 ? (
+              filteredFavorites.map((fav, idx) => {
+                const isCur = isTrackMatch(fav, currentTrack);
+                const itemRef = fav.sourceUrl || fav.uri || fav.id || null;
                 return (
                   <div
-                    key={item.id || item.uri || idx}
+                    key={fav.key || fav.id || idx}
                     className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''}`}
-                    onClick={() => onPlayTrack && onPlayTrack(itemUri, queueOffset, item, queue?.meta?.contextUri)}
+                    onClick={() => onPlayTrack && onPlayTrack(itemRef, isCur ? 0 : idx + 1, fav)}
                     role="button"
                     tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onPlayTrack && onPlayTrack(itemRef, isCur ? 0 : idx + 1, fav);
+                      }
+                    }}
                   >
                     <img
-                      src={item.albumArt || '/default-album-art.png'}
+                      src={fav.albumArt || '/default-album-art.png'}
                       alt=""
                       className="sidebar-queue-item-art"
                       onError={(e) => {
@@ -1288,18 +1430,31 @@ export default function SidebarDock({
                       }}
                     />
                     <div className="sidebar-queue-item-meta">
-                      <div className="queue-item-title">{item.title || 'Unknown Title'}</div>
-                      <div className="queue-item-artist">{item.artist || 'Unknown Artist'}</div>
+                      <div className="queue-item-title">{fav.title || 'Unknown Title'}</div>
+                      <div className="queue-item-artist">{fav.artist || 'Unknown Artist'}</div>
                     </div>
-                    <span className="queue-item-time">
-                      {formatDuration(item.duration_ms || item.duration)}
-                    </span>
+                    <button
+                      type="button"
+                      className="queue-fav-remove-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (onToggleFavorite) onToggleFavorite(fav, false);
+                        else MediaService.toggleFavorite(fav, false);
+                      }}
+                      aria-label={`Remove ${fav.title} from Favorites`}
+                    >
+                      <Heart size={11} fill="var(--accent, #1db954)" color="var(--accent, #1db954)" />
+                    </button>
                   </div>
                 );
               })
             ) : (
               <div className="sidebar-queue-none">
-                <span>{isAuthenticated ? 'No upcoming tracks in queue' : 'Connect Spotify to see full queue'}</span>
+                <span>
+                  {favQuery.trim()
+                    ? `No favorites matching "${favQuery.trim()}"`
+                    : 'No saved favorites yet'}
+                </span>
               </div>
             )}
           </div>
