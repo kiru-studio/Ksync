@@ -26,6 +26,7 @@ namespace smtc_bridge
         public string? ArtBase64 { get; set; }
         public string ArtCacheKey { get; set; } = "";
         public bool IsPlaying { get; set; }
+        public double StartTimeMs { get; set; }
         public double PositionMs { get; set; }
         public double DurationMs { get; set; }
         public bool CanSeek { get; set; }
@@ -43,6 +44,11 @@ namespace smtc_bridge
         private static string? _activeSessionId = null;
         private static string? _manualSessionId = null;
         private static readonly object _lock = new object();
+        private static bool _hasEmittedState = false;
+        private static string _lastEmittedFingerprint = "";
+        private static bool _lastEmittedIsPlaying = false;
+        private static double _lastEmittedPositionMs = 0;
+        private static DateTime _lastEmittedUtc = DateTime.MinValue;
 
         // Platform configuration synced from Electron settings
         private static string _switchMode = "auto"; // "auto" | "pinned"
@@ -106,14 +112,25 @@ namespace smtc_bridge
 
             lock (_lock)
             {
-                EvaluateAndBroadcastLocked(forceEmit: true);
+                if (!_hasEmittedState)
+                {
+                    EvaluateAndBroadcastLocked(forceEmit: true, bypassDedup: true);
+                }
             }
 
-            // Start listening on stdin
-            _ = Task.Run(ReadStdin);
+            // Run stdin loop directly so closing/crashing parent exits cleanly instead of orphaning
+            await ReadStdin();
 
-            // Keep alive
-            await Task.Delay(-1);
+            lock (_lock)
+            {
+                foreach (var tracked in _sessions.Values)
+                {
+                    DetachEvents(tracked.Session);
+                }
+                _sessions.Clear();
+            }
+            try { _mediaManager?.Dispose(); } catch { }
+            SystemAudio.Shutdown();
         }
 
         private static void MediaManager_OnAnySessionOpened(MediaSession session)
@@ -141,7 +158,7 @@ namespace smtc_bridge
                     _activeSessionId = null;
                 }
 
-                EvaluateAndBroadcastLocked(forceEmit: true);
+                EvaluateAndBroadcastLocked(forceEmit: true, bypassDedup: true);
             }
         }
 
@@ -195,7 +212,7 @@ namespace smtc_bridge
             RefreshSessionState(session, invalidateArt: false);
         }
 
-        private static void RefreshSessionState(MediaSession session, bool invalidateArt, bool markActivity = false)
+        private static void RefreshSessionState(MediaSession session, bool invalidateArt, bool markActivity = false, bool bypassDedup = false)
         {
             if (session == null) return;
 
@@ -212,15 +229,30 @@ namespace smtc_bridge
                 var (platform, appName, processCandidates) = ClassifySession(session.Id, rawTitle, rawArtist, rawAlbum);
                 var (cleanTitle, cleanArtist) = NormalizeMetadata(platform, rawTitle, rawArtist);
 
-                bool isPlaying = playbackInfo?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                var playbackStatus = playbackInfo?.PlaybackStatus;
+                bool previousIsPlaying = false;
+                lock (_lock)
+                {
+                    if (_sessions.TryGetValue(session.Id, out var prevState))
+                    {
+                        previousIsPlaying = prevState.IsPlaying;
+                    }
+                }
+
+                bool isPlaying = playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                    || (playbackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Changing && previousIsPlaying);
                 bool canSeek = playbackInfo?.Controls?.IsPlaybackPositionEnabled ?? false;
                 bool canShuffle = playbackInfo?.Controls?.IsShuffleEnabled ?? false;
                 bool canRepeat = playbackInfo?.Controls?.IsRepeatEnabled ?? false;
                 bool shuffleState = playbackInfo?.IsShuffleActive ?? false;
                 string repeatState = MapAutoRepeatMode(playbackInfo?.AutoRepeatMode);
 
-                double basePos = timelineProperties.Position.TotalMilliseconds;
-                if (isPlaying && timelineProperties.LastUpdatedTime > DateTimeOffset.MinValue)
+                double startMs = Math.Max(0, timelineProperties?.StartTime.TotalMilliseconds ?? 0);
+                double endMs = Math.Max(0, timelineProperties?.EndTime.TotalMilliseconds ?? 0);
+                double durationMs = endMs > startMs ? (endMs - startMs) : endMs;
+                double rawPos = timelineProperties?.Position.TotalMilliseconds ?? 0;
+                double basePos = Math.Max(0, rawPos - startMs);
+                if (isPlaying && timelineProperties != null && timelineProperties.LastUpdatedTime > DateTimeOffset.MinValue)
                 {
                     var diff = (DateTimeOffset.UtcNow - timelineProperties.LastUpdatedTime).TotalMilliseconds;
                     if (diff > 0 && diff < 86400000)
@@ -228,7 +260,6 @@ namespace smtc_bridge
                         basePos += diff;
                     }
                 }
-                double durationMs = Math.Max(0, timelineProperties.EndTime.TotalMilliseconds);
                 if (durationMs > 0 && basePos > durationMs)
                 {
                     basePos = durationMs;
@@ -243,7 +274,7 @@ namespace smtc_bridge
                     if (_sessions.TryGetValue(session.Id, out var existing))
                     {
                         existingArt = existing.ArtBase64;
-                        if (existing.ArtCacheKey != artSignature)
+                        if (existing.ArtCacheKey != artSignature || string.IsNullOrEmpty(existing.ArtBase64))
                         {
                             needsArtFetch = true;
                         }
@@ -258,7 +289,7 @@ namespace smtc_bridge
                     {
                         if (mediaProperties?.Thumbnail != null)
                         {
-                            var stream = mediaProperties.Thumbnail.OpenReadAsync().GetAwaiter().GetResult();
+                            using var stream = mediaProperties.Thumbnail.OpenReadAsync().GetAwaiter().GetResult();
                             using var memStream = new MemoryStream();
                             using (var buffer = stream.AsStreamForRead())
                             {
@@ -267,7 +298,11 @@ namespace smtc_bridge
                             var bytes = memStream.ToArray();
                             if (bytes.Length > 0)
                             {
-                                artBase64 = "data:image/jpeg;base64," + Convert.ToBase64String(bytes);
+                                string mime = (!string.IsNullOrWhiteSpace(stream.ContentType) &&
+                                               stream.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                                    ? stream.ContentType
+                                    : "image/jpeg";
+                                artBase64 = $"data:{mime};base64," + Convert.ToBase64String(bytes);
                             }
                         }
                     }
@@ -290,6 +325,7 @@ namespace smtc_bridge
                     tracked.ArtBase64 = artBase64;
                     tracked.ArtCacheKey = artSignature;
                     tracked.IsPlaying = isPlaying;
+                    tracked.StartTimeMs = startMs;
                     tracked.PositionMs = Math.Max(0, basePos);
                     tracked.DurationMs = durationMs;
                     tracked.CanSeek = canSeek;
@@ -312,7 +348,11 @@ namespace smtc_bridge
                         }
                     }
 
-                    EvaluateAndBroadcastLocked(forceEmit: tracked.SessionId == _activeSessionId || (!wasPlaying && isPlaying));
+                    bool startedPlaying = !wasPlaying && isPlaying;
+                    EvaluateAndBroadcastLocked(
+                        forceEmit: tracked.SessionId == _activeSessionId || startedPlaying,
+                        bypassDedup: bypassDedup,
+                        syncAppVolumeOnActive: startedPlaying && tracked.SessionId == _activeSessionId);
                 }
             }
             catch { }
@@ -395,7 +435,7 @@ namespace smtc_bridge
                 .First();
         }
 
-        private static void EvaluateAndBroadcastLocked(bool forceEmit = false)
+        private static void EvaluateAndBroadcastLocked(bool forceEmit = false, bool bypassDedup = false, bool syncAppVolumeOnActive = false)
         {
             var previousActiveId = _activeSessionId;
             var selected = SelectActiveSessionLocked();
@@ -424,41 +464,93 @@ namespace smtc_bridge
                 })
                 .ToList();
 
+            string sessionsSummary = string.Join(";", availableSessions.Select(s => $"{s.sessionId}:{s.title}:{s.isPlaying}:{s.enabled}"));
+
             if (selected == null)
             {
-                SystemAudio.WriteJson(new
+                string noSessFingerprint = $"noSession|{sessionsSummary}";
+                if (bypassDedup || !_hasEmittedState || !string.Equals(noSessFingerprint, _lastEmittedFingerprint, StringComparison.Ordinal))
                 {
-                    type = "noSession",
-                    availableSessions
-                });
+                    _hasEmittedState = true;
+                    _lastEmittedFingerprint = noSessFingerprint;
+                    _lastEmittedIsPlaying = false;
+                    _lastEmittedPositionMs = 0;
+                    _lastEmittedUtc = DateTime.UtcNow;
+                    SystemAudio.WriteJson(new
+                    {
+                        type = "noSession",
+                        availableSessions
+                    });
+                }
                 return;
             }
 
-            var state = new
+            int artLen = selected.ArtBase64?.Length ?? 0;
+            string artTail = artLen > 16 ? selected.ArtBase64!.Substring(artLen - 16) : (selected.ArtBase64 ?? "");
+            string fingerprint = string.Join("|",
+                "nowPlaying",
+                selected.SessionId,
+                selected.Platform,
+                selected.AppName,
+                selected.Title,
+                selected.Artist,
+                selected.Album,
+                artLen,
+                artTail,
+                selected.IsPlaying,
+                Math.Round(selected.DurationMs),
+                selected.CanSeek,
+                selected.CanShuffle,
+                selected.CanRepeat,
+                selected.ShuffleState,
+                selected.RepeatState,
+                sessionsSummary);
+
+            double expectedPos = _lastEmittedIsPlaying
+                ? _lastEmittedPositionMs + Math.Max(0, (DateTime.UtcNow - _lastEmittedUtc).TotalMilliseconds)
+                : _lastEmittedPositionMs;
+            bool positionJumped = Math.Abs(selected.PositionMs - expectedPos) > 1200;
+
+            bool shouldEmit = bypassDedup ||
+                              !_hasEmittedState ||
+                              activeChanged ||
+                              positionJumped ||
+                              !string.Equals(fingerprint, _lastEmittedFingerprint, StringComparison.Ordinal);
+
+            if (shouldEmit)
             {
-                type = "nowPlaying",
-                sessionId = selected.SessionId,
-                platform = selected.Platform,
-                appName = selected.AppName,
-                processName = selected.ProcessCandidates.FirstOrDefault() ?? "",
-                title = selected.Title,
-                artist = selected.Artist,
-                album = selected.Album,
-                artBase64 = selected.ArtBase64,
-                isPlaying = selected.IsPlaying,
-                positionMs = selected.PositionMs,
-                durationMs = selected.DurationMs,
-                canSeek = selected.CanSeek,
-                canShuffle = selected.CanShuffle,
-                canRepeat = selected.CanRepeat,
-                shuffleState = selected.ShuffleState,
-                repeatState = selected.RepeatState,
-                availableSessions
-            };
+                _hasEmittedState = true;
+                _lastEmittedFingerprint = fingerprint;
+                _lastEmittedIsPlaying = selected.IsPlaying;
+                _lastEmittedPositionMs = selected.PositionMs;
+                _lastEmittedUtc = DateTime.UtcNow;
 
-            SystemAudio.WriteJson(state);
+                var state = new
+                {
+                    type = "nowPlaying",
+                    sessionId = selected.SessionId,
+                    platform = selected.Platform,
+                    appName = selected.AppName,
+                    processName = selected.ProcessCandidates.FirstOrDefault() ?? "",
+                    title = selected.Title,
+                    artist = selected.Artist,
+                    album = selected.Album,
+                    artBase64 = selected.ArtBase64,
+                    isPlaying = selected.IsPlaying,
+                    positionMs = selected.PositionMs,
+                    durationMs = selected.DurationMs,
+                    canSeek = selected.CanSeek,
+                    canShuffle = selected.CanShuffle,
+                    canRepeat = selected.CanRepeat,
+                    shuffleState = selected.ShuffleState,
+                    repeatState = selected.RepeatState,
+                    availableSessions
+                };
 
-            if (activeChanged)
+                SystemAudio.WriteJson(state);
+            }
+
+            if (activeChanged || syncAppVolumeOnActive)
             {
                 int vol = SystemAudio.GetProcessVolume(selected.ProcessCandidates);
                 if (vol >= 0)
@@ -495,10 +587,23 @@ namespace smtc_bridge
             // 1. Spotify (Desktop / Store / PWA)
             if (id.Contains("spotify") || id.Contains("pjibgclleladliembfgfagdaldikeohf"))
             {
-                return ("spotify", "Spotify", new[] { "Spotify" });
+                if (id.Contains("pjibgclleladliembfgfagdaldikeohf"))
+                {
+                    string? pwaBrowser = DetectBrowserProcess(id);
+                    if (pwaBrowser != null)
+                    {
+                        return ("spotify", "Spotify Web", GetBrowserProcessCandidates(pwaBrowser));
+                    }
+                    return ("spotify", "Spotify Web", new[]
+                    {
+                        "chrome", "chrome_proxy", "msedge", "msedge_proxy", "brave",
+                        "Spotify", "SpotifyAB.SpotifyMusic"
+                    });
+                }
+                return ("spotify", "Spotify", new[] { "Spotify", "SpotifyAB.SpotifyMusic" });
             }
 
-            // 2. YouTube Music Desktop Apps & Official Chrome/Edge PWA
+            // 2. YouTube Music Desktop Apps & Official Chrome/Edge/Brave PWA
             if (id.Contains("youtube-music") ||
                 id.Contains("youtubemusic") ||
                 id.Contains("ytmusic") ||
@@ -507,17 +612,29 @@ namespace smtc_bridge
                 id.Contains("th-ch") ||
                 id.Contains("cinhimbnkkaeohfgghhklpknlkffj"))
             {
+                string? pwaBrowser = DetectBrowserProcess(id);
+                if (pwaBrowser != null)
+                {
+                    return ("ytmusic", "YouTube Music", GetBrowserProcessCandidates(pwaBrowser));
+                }
+                if (id.Contains("cinhimbnkkaeohfgghhklpknlkffj"))
+                {
+                    return ("ytmusic", "YouTube Music", new[]
+                    {
+                        "chrome", "chrome_proxy", "msedge", "msedge_proxy", "brave"
+                    });
+                }
                 return ("ytmusic", "YouTube Music", new[]
                 {
-                    "YouTube Music", "YouTubeMusic", "PearDesktop", "ytmdesktop",
-                    "YouTube Music Desktop App", "chrome", "msedge", "brave"
+                    "YouTube Music", "YouTubeMusic", "PearDesktop", "Pear Desktop", "ytmdesktop",
+                    "YouTube Music Desktop App", "com.github.th-ch.youtube-music", "msedgewebview2", "electron"
                 });
             }
 
             // 3. Apple Music / iTunes
-            if (id.Contains("applemusic") || id.Contains("apple.music") || id.Contains("itunes"))
+            if (id.Contains("applemusic") || id.Contains("apple.music") || id.Contains("appleinc.applemusic") || id.Contains("itunes"))
             {
-                return ("applemusic", "Apple Music", new[] { "AppleMusic", "iTunes" });
+                return ("applemusic", "Apple Music", new[] { "AppleMusic", "Apple Music", "AppleInc.AppleMusicWin", "iTunes" });
             }
 
             // 4. TIDAL
@@ -529,7 +646,7 @@ namespace smtc_bridge
             // 5. Deezer
             if (id.Contains("deezer"))
             {
-                return ("deezer", "Deezer", new[] { "Deezer" });
+                return ("deezer", "Deezer", new[] { "Deezer", "DeezerMusic" });
             }
 
             // 6. SoundCloud
@@ -549,6 +666,7 @@ namespace smtc_bridge
             if (browserProc != null)
             {
                 string browserDisplay = FormatBrowserName(browserProc);
+                string[] browserCandidates = GetBrowserProcessCandidates(browserProc);
                 var browserWindows = GetWindowTitlesForProcess(browserProc);
 
                 // Check window titles first (most accurate when tab is active or in its own window)
@@ -556,45 +674,45 @@ namespace smtc_bridge
                 {
                     string wt = winTitle.ToLowerInvariant();
                     if (wt.Contains("youtube music"))
-                        return ("ytmusic", "YouTube Music", new[] { browserProc });
+                        return ("ytmusic", "YouTube Music", browserCandidates);
                     if (wt.Contains("soundcloud"))
-                        return ("soundcloud", "SoundCloud", new[] { browserProc });
+                        return ("soundcloud", "SoundCloud", browserCandidates);
                     if (wt.Contains("spotify"))
-                        return ("spotify", "Spotify Web", new[] { browserProc });
+                        return ("spotify", "Spotify Web", browserCandidates);
                     if (wt.Contains("apple music"))
-                        return ("applemusic", "Apple Music", new[] { browserProc });
+                        return ("applemusic", "Apple Music", browserCandidates);
                     if (wt.Contains("tidal"))
-                        return ("tidal", "TIDAL", new[] { browserProc });
+                        return ("tidal", "TIDAL", browserCandidates);
                     if (wt.Contains("deezer"))
-                        return ("deezer", "Deezer", new[] { browserProc });
+                        return ("deezer", "Deezer", browserCandidates);
                     if (wt.Contains("amazon music"))
-                        return ("amazonmusic", "Amazon Music", new[] { browserProc });
+                        return ("amazonmusic", "Amazon Music", browserCandidates);
                 }
 
                 // Metadata heuristics (works even when YT Music tab is in the background!)
                 if (title.EndsWith(" - YouTube Music", StringComparison.OrdinalIgnoreCase))
                 {
-                    return ("ytmusic", "YouTube Music", new[] { browserProc });
+                    return ("ytmusic", "YouTube Music", browserCandidates);
                 }
                 if (artist.EndsWith(" - Topic", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(album))
                 {
-                    return ("ytmusic", "YouTube Music", new[] { browserProc });
+                    return ("ytmusic", "YouTube Music", browserCandidates);
                 }
 
                 foreach (var winTitle in browserWindows)
                 {
                     if (winTitle.Contains("- YouTube", StringComparison.OrdinalIgnoreCase))
                     {
-                        return ("youtube", "YouTube", new[] { browserProc });
+                        return ("youtube", "YouTube", browserCandidates);
                     }
                 }
 
                 if (title.EndsWith(" - YouTube", StringComparison.OrdinalIgnoreCase))
                 {
-                    return ("youtube", "YouTube", new[] { browserProc });
+                    return ("youtube", "YouTube", browserCandidates);
                 }
 
-                return ("browser", browserDisplay, new[] { browserProc });
+                return ("browser", browserDisplay, browserCandidates);
             }
 
             // 9. Local / Desktop Media Players
@@ -603,7 +721,7 @@ namespace smtc_bridge
             if (id.Contains("musicbee")) return ("local", "MusicBee", new[] { "MusicBee" });
             if (id.Contains("plexamp")) return ("local", "Plexamp", new[] { "Plexamp" });
             if (id.Contains("aimp")) return ("local", "AIMP", new[] { "AIMP" });
-            if (id.Contains("zunemusic") || id.Contains("mediaplayer")) return ("local", "Media Player", new[] { "Microsoft.Media.Player", "Music.UI" });
+            if (id.Contains("zunemusic") || id.Contains("mediaplayer")) return ("local", "Media Player", new[] { "Microsoft.Media.Player", "Music.UI", "Microsoft.ZuneMusic" });
             if (id.Contains("potplayer")) return ("local", "PotPlayer", new[] { "PotPlayerMini64", "PotPlayer64", "PotPlayer" });
             if (id.Contains("winamp")) return ("local", "Winamp", new[] { "winamp" });
             if (id.Contains("dopamine")) return ("local", "Dopamine", new[] { "Dopamine" });
@@ -612,13 +730,45 @@ namespace smtc_bridge
             // Generic fallback
             string fallbackProc = ExtractCleanProcessName(sessionId ?? "");
             string fallbackName = string.IsNullOrWhiteSpace(fallbackProc) ? "Media Player" : fallbackProc;
-            return ("local", fallbackName, string.IsNullOrWhiteSpace(fallbackProc) ? Array.Empty<string>() : new[] { fallbackProc });
+            return ("local", fallbackName, BuildFallbackCandidates(sessionId ?? "", fallbackProc));
+        }
+
+        private static string[] GetBrowserProcessCandidates(string browserProc)
+        {
+            return browserProc.ToLowerInvariant() switch
+            {
+                "chrome" => new[] { "chrome", "chrome_proxy" },
+                "msedge" => new[] { "msedge", "msedge_proxy", "msedgewebview2" },
+                _ => new[] { browserProc }
+            };
+        }
+
+        private static string[] BuildFallbackCandidates(string sessionId, string fallbackProc)
+        {
+            var list = new List<string>();
+            if (!string.IsNullOrWhiteSpace(fallbackProc))
+            {
+                list.Add(fallbackProc);
+            }
+            if (!string.IsNullOrWhiteSpace(sessionId))
+            {
+                string trimmed = sessionId.Trim();
+                int bang = trimmed.IndexOf('!');
+                string beforeBang = bang > 0 ? trimmed.Substring(0, bang) : trimmed;
+                int underscore = beforeBang.IndexOf('_');
+                string pkg = underscore > 0 ? beforeBang.Substring(0, underscore) : beforeBang;
+                if (!string.IsNullOrWhiteSpace(pkg) && !list.Contains(pkg, StringComparer.OrdinalIgnoreCase))
+                {
+                    list.Add(pkg);
+                }
+            }
+            return list.ToArray();
         }
 
         private static string? DetectBrowserProcess(string lowerId)
         {
             if (lowerId.Contains("chrome")) return "chrome";
-            if (lowerId.Contains("msedge") || lowerId.Contains("edge")) return "msedge";
+            if (lowerId.Contains("msedge") || lowerId.Contains("microsoftedge") || lowerId.Contains("edge.exe")) return "msedge";
             if (lowerId.Contains("brave")) return "brave";
             if (lowerId.Contains("firefox") || lowerId.Contains("308046b0af4a39cb")) return "firefox";
             if (lowerId.Contains("opera")) return "opera";
@@ -650,6 +800,10 @@ namespace smtc_bridge
         {
             if (string.IsNullOrWhiteSpace(sessionId)) return "";
             string s = sessionId.Trim();
+            if (s.Contains('\\') || s.Contains('/'))
+            {
+                try { return Path.GetFileNameWithoutExtension(s); } catch { }
+            }
             int bang = s.IndexOf('!');
             if (bang > 0) s = s.Substring(0, bang);
             int underscore = s.IndexOf('_');
@@ -659,7 +813,7 @@ namespace smtc_bridge
                 s = s.Substring(0, s.Length - 4);
             }
             int lastDot = s.LastIndexOf('.');
-            if (lastDot > 0 && lastDot < s.Length - 1 && !s.Contains('\\'))
+            if (lastDot > 0 && lastDot < s.Length - 1)
             {
                 s = s.Substring(lastDot + 1);
             }
@@ -669,10 +823,12 @@ namespace smtc_bridge
         private static List<string> GetWindowTitlesForProcess(string processName)
         {
             var titles = new List<string>();
+            System.Diagnostics.Process[]? procs = null;
             try
             {
                 var pids = new HashSet<uint>();
-                foreach (var p in System.Diagnostics.Process.GetProcessesByName(processName))
+                procs = System.Diagnostics.Process.GetProcessesByName(processName);
+                foreach (var p in procs)
                 {
                     try { pids.Add((uint)p.Id); } catch { }
                 }
@@ -693,6 +849,16 @@ namespace smtc_bridge
                 }, IntPtr.Zero);
             }
             catch { }
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
             return titles;
         }
 
@@ -791,7 +957,7 @@ namespace smtc_bridge
                                 }
                                 _enabledPlatforms = next;
                             }
-                            EvaluateAndBroadcastLocked(forceEmit: true);
+                            EvaluateAndBroadcastLocked(forceEmit: true, bypassDedup: true);
                         }
                         continue;
                     }
@@ -806,7 +972,7 @@ namespace smtc_bridge
                                 {
                                     _manualSessionId = sid;
                                     _activeSessionId = sid;
-                                    EvaluateAndBroadcastLocked(forceEmit: true);
+                                    EvaluateAndBroadcastLocked(forceEmit: true, bypassDedup: true);
                                 }
                             }
                         }
@@ -814,9 +980,10 @@ namespace smtc_bridge
                     }
                     if (cmd == "getSpotifyVolume" || cmd == "getAppVolume")
                     {
-                        string[] candidates = new[] { "Spotify" };
-                        string platform = "spotify";
-                        string appName = "Spotify";
+                        bool isLegacySpotifyCmd = string.Equals(cmd, "getSpotifyVolume", StringComparison.Ordinal);
+                        string[] candidates = Array.Empty<string>();
+                        string platform = "";
+                        string appName = "";
                         lock (_lock)
                         {
                             if (_activeSessionId != null && _sessions.TryGetValue(_activeSessionId, out var active) && active.ProcessCandidates.Length > 0)
@@ -826,17 +993,25 @@ namespace smtc_bridge
                                 appName = active.AppName;
                             }
                         }
-                        int vol = SystemAudio.GetProcessVolume(candidates);
+                        if (candidates.Length == 0 && isLegacySpotifyCmd)
+                        {
+                            candidates = new[] { "Spotify", "SpotifyAB.SpotifyMusic" };
+                            platform = "spotify";
+                            appName = "Spotify";
+                        }
+                        int vol = candidates.Length > 0 ? SystemAudio.GetProcessVolume(candidates) : -1;
                         SystemAudio.WriteJson(new { type = "appVolume", volume = vol, platform, appName });
                         continue;
                     }
                     if (cmd == "setSpotifyVolume" || cmd == "setAppVolume")
                     {
-                        if (doc.RootElement.TryGetProperty("volume", out var volProp))
+                        if (doc.RootElement.TryGetProperty("volume", out var volProp) &&
+                            volProp.ValueKind == JsonValueKind.Number)
                         {
-                            int targetVol = volProp.GetInt32();
-                            string[] candidates = new[] { "Spotify" };
-                            string platform = "spotify";
+                            bool isLegacySpotifyCmd = string.Equals(cmd, "setSpotifyVolume", StringComparison.Ordinal);
+                            int targetVol = Math.Clamp((int)Math.Round(volProp.GetDouble()), 0, 100);
+                            string[] candidates = Array.Empty<string>();
+                            string platform = "";
                             lock (_lock)
                             {
                                 if (_activeSessionId != null && _sessions.TryGetValue(_activeSessionId, out var active) && active.ProcessCandidates.Length > 0)
@@ -845,7 +1020,12 @@ namespace smtc_bridge
                                     platform = active.Platform;
                                 }
                             }
-                            bool ok = SystemAudio.SetProcessVolume(candidates, targetVol);
+                            if (candidates.Length == 0 && isLegacySpotifyCmd)
+                            {
+                                candidates = new[] { "Spotify", "SpotifyAB.SpotifyMusic" };
+                                platform = "spotify";
+                            }
+                            bool ok = candidates.Length > 0 && SystemAudio.SetProcessVolume(candidates, targetVol);
                             SystemAudio.WriteJson(new { type = "appVolumeResult", success = ok, volume = targetVol, platform });
                         }
                         continue;
@@ -880,10 +1060,17 @@ namespace smtc_bridge
                             await session.ControlSession.TrySkipPreviousAsync();
                             break;
                         case "seek":
-                            if (activeTracked.CanSeek)
+                            if (activeTracked.CanSeek &&
+                                doc.RootElement.TryGetProperty("positionMs", out var posProp) &&
+                                posProp.ValueKind == JsonValueKind.Number)
                             {
-                                var posMs = doc.RootElement.GetProperty("positionMs").GetDouble();
-                                await session.ControlSession.TryChangePlaybackPositionAsync((long)(posMs * 10000));
+                                double posMs = Math.Max(0, posProp.GetDouble());
+                                if (activeTracked.DurationMs > 0)
+                                {
+                                    posMs = Math.Min(posMs, activeTracked.DurationMs);
+                                }
+                                long targetTicks = (long)((activeTracked.StartTimeMs + posMs) * 10000.0);
+                                await session.ControlSession.TryChangePlaybackPositionAsync(targetTicks);
                             }
                             break;
                         case "setShuffle":
@@ -902,7 +1089,7 @@ namespace smtc_bridge
                                     }
                                 }
                                 await session.ControlSession.TryChangeShuffleActiveAsync(targetShuffle);
-                                RefreshSessionState(session, invalidateArt: false);
+                                RefreshSessionState(session, invalidateArt: false, bypassDedup: true);
                             }
                             break;
                         case "setRepeat":
@@ -921,7 +1108,7 @@ namespace smtc_bridge
                                     _ => Windows.Media.MediaPlaybackAutoRepeatMode.None
                                 };
                                 await session.ControlSession.TryChangeAutoRepeatModeAsync(targetMode);
-                                RefreshSessionState(session, invalidateArt: false);
+                                RefreshSessionState(session, invalidateArt: false, bypassDedup: true);
                             }
                             break;
                     }

@@ -10,6 +10,7 @@ const REQUEST_TIMEOUT_MS = 4000;
 
 const queueCache = new Map();
 const metadataCache = new Map();
+const ytmVideoCache = new Map();
 
 function getCached(cache, key) {
   const entry = cache.get(key);
@@ -48,7 +49,7 @@ async function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
       signal,
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'ksync/2.6.0 (https://github.com/kiru-studio/Ksync)',
+        'User-Agent': 'ksync/2.6.1 (https://github.com/kiru-studio/Ksync)',
       },
     });
     if (!res.ok) return null;
@@ -84,7 +85,7 @@ function normalizeText(str) {
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '')
+    .replace(/[^\p{L}\p{N}]/gu, '')
     .trim();
 }
 
@@ -153,7 +154,7 @@ function getDeezerCover(albumObj, fallbackMd5 = null) {
 function pickBestDeezerHit(list, title, artist, album) {
   if (!Array.isArray(list) || list.length === 0) return null;
   let best = null;
-  let bestScore = -1;
+  let bestScore = -Infinity;
   for (const hit of list) {
     if (!hit || !hit.title) continue;
     const s = scoreCandidate(
@@ -169,13 +170,13 @@ function pickBestDeezerHit(list, title, artist, album) {
       best = hit;
     }
   }
-  return bestScore >= 30 ? best : list[0];
+  return bestScore >= 30 ? best : (best || list[0]);
 }
 
 function pickBestItunesHit(list, title, artist, album) {
   if (!Array.isArray(list) || list.length === 0) return null;
   let best = null;
-  let bestScore = -1;
+  let bestScore = -Infinity;
   for (const hit of list) {
     if (!hit || !hit.trackName) continue;
     const s = scoreCandidate(
@@ -191,7 +192,7 @@ function pickBestItunesHit(list, title, artist, album) {
       best = hit;
     }
   }
-  return bestScore >= 30 ? best : list[0];
+  return bestScore >= 30 ? best : (best || list[0]);
 }
 
 function deduplicateItems(items, excludeTitle) {
@@ -200,8 +201,10 @@ function deduplicateItems(items, excludeTitle) {
   for (const item of items) {
     if (!item || !item.title) continue;
     if (excludeTitle && isSameTrack(item.title, excludeTitle)) continue;
-    const key = `${normalizeText(item.title)}:::${normalizeText(item.artist)}`;
-    if (!key || seen.has(key)) continue;
+    const normTitle = normalizeText(item.title) || item.title.toLowerCase().trim();
+    const normArtist = normalizeText(item.artist) || String(item.artist || '').toLowerCase().trim();
+    const key = `${normTitle}:::${normArtist}`;
+    if (!normTitle || seen.has(key)) continue;
     seen.add(key);
     result.push(item);
     if (result.length >= 25) break;
@@ -215,7 +218,7 @@ async function getDeezerRelatedQueue(title, artist, album) {
   const query = `${cleanedTitle} ${primaryArtist}`.trim();
 
   let json = await fetchJson(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=10`);
-  if ((!json || !Array.isArray(json.data) || json.data.length === 0) && json?.total === 0 && primaryArtist) {
+  if ((!json || !Array.isArray(json.data) || json.data.length === 0) && primaryArtist) {
     json = await fetchJson(`https://api.deezer.com/search?q=${encodeURIComponent(cleanedTitle)}&limit=10`);
   }
   const searchHits = Array.isArray(json?.data) ? json.data : [];
@@ -508,9 +511,142 @@ async function resolveTrackMetadata(title, artist = '', album = '') {
   return fallback;
 }
 
+function extractInnertubeHits(root) {
+  const hits = [];
+  const tabs = root?.contents?.tabbedSearchResultsRenderer?.tabs;
+  if (!Array.isArray(tabs)) return hits;
+
+  const collectRenderers = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectRenderers(item);
+      return;
+    }
+    if (node.musicResponsiveListItemRenderer) {
+      const r = node.musicResponsiveListItemRenderer;
+      const flex = r.flexColumns || [];
+      const col0Runs = flex[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+      const col1Runs = flex[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+
+      const title = col0Runs.map((run) => run.text || '').join('').trim();
+      const videoId =
+        r.playlistItemData?.videoId ||
+        r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+        col0Runs.find((run) => run.navigationEndpoint?.watchEndpoint?.videoId)?.navigationEndpoint?.watchEndpoint?.videoId ||
+        r.navigationEndpoint?.watchEndpoint?.videoId ||
+        null;
+
+      if (videoId && title) {
+        let artist = '';
+        let album = '';
+        const textSegments = [];
+        for (const run of col1Runs) {
+          const t = (run.text || '').trim();
+          if (!t || t === '•' || t === '·' || t === '&' || t === ',') continue;
+          const pageType = run.navigationEndpoint?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType;
+          if (pageType === 'MUSIC_PAGE_TYPE_ARTIST') {
+            artist = artist ? `${artist}, ${t}` : t;
+          } else if (pageType === 'MUSIC_PAGE_TYPE_ALBUM') {
+            if (!album) album = t;
+          } else if (!/^(song|video|single|ep|\d+:\d{2}(:\d{2})?|[\d.,]+[KMB]?\s+(views|plays))$/i.test(t)) {
+            textSegments.push(t);
+          }
+        }
+        if (!artist && textSegments.length > 0) artist = textSegments[0];
+        if (!album && textSegments.length > 1) album = textSegments[1];
+        hits.push({ videoId, title, artist, album });
+      }
+      return;
+    }
+    for (const val of Object.values(node)) {
+      if (val && typeof val === 'object') collectRenderers(val);
+    }
+  };
+
+  collectRenderers(tabs);
+  return hits;
+}
+
+async function queryYouTubeMusicInnertube(query, useSongsFilter) {
+  const { signal, cleanup } = createTimeoutSignal(5000);
+  try {
+    const body = {
+      context: {
+        client: {
+          clientName: 'WEB_REMIX',
+          clientVersion: '1.20241104.01.00',
+          hl: 'en',
+          gl: 'US',
+        },
+      },
+      query,
+      ...(useSongsFilter ? { params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV' } : {}),
+    };
+    const res = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Origin: 'https://music.youtube.com',
+        Referer: 'https://music.youtube.com/',
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return [];
+    const json = await res.json();
+    return extractInnertubeHits(json);
+  } catch (_) {
+    return [];
+  } finally {
+    if (cleanup) cleanup();
+  }
+}
+
+async function searchYouTubeMusicVideo(title, artist = '', album = '') {
+  if (!title || typeof title !== 'string') return null;
+  const cacheKey = `${normalizeText(title) || title.toLowerCase().trim()}:::${normalizeText(artist) || String(artist || '').toLowerCase().trim()}:::${normalizeText(album) || String(album || '').toLowerCase().trim()}`;
+  const cached = getCached(ytmVideoCache, cacheKey);
+  if (cached !== undefined) return cached;
+
+  const cleanedTitle = cleanTrackTitle(title) || title.trim();
+  const primaryArtist = extractPrimaryArtist(artist);
+  const query = `${cleanedTitle} ${primaryArtist}`.trim();
+
+  const pickBest = (hits) => {
+    let best = null;
+    let bestScore = -Infinity;
+    for (const hit of hits) {
+      if (!hit || !hit.videoId || !hit.title) continue;
+      const s = scoreCandidate(hit.title, hit.artist || '', hit.album || '', title, artist, album);
+      if (s > bestScore) {
+        bestScore = s;
+        best = hit;
+      }
+    }
+    return best && bestScore >= 20 ? { best, bestScore } : null;
+  };
+
+  let picked = pickBest(await queryYouTubeMusicInnertube(query, true));
+  if (!picked || picked.bestScore < 30) {
+    const fallbackPicked = pickBest(await queryYouTubeMusicInnertube(query, false));
+    if (fallbackPicked && (!picked || fallbackPicked.bestScore > picked.bestScore)) {
+      picked = fallbackPicked;
+    }
+  }
+
+  const result = picked ? picked.best : null;
+  setCached(ytmVideoCache, cacheKey, result, result ? CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS);
+  return result;
+}
+
 module.exports = {
   getRelatedQueue,
   resolveTrackMetadata,
+  searchYouTubeMusicVideo,
   cleanTrackTitle,
   extractPrimaryArtist,
+  normalizeText,
+  scoreCandidate,
 };

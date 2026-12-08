@@ -5,12 +5,18 @@
 const api = typeof window !== 'undefined' && window.electronAPI;
 
 let currentPlayerState = null;
-let updateCallback = null;
+const stateListeners = new Set();
+
+function notifyStateListeners() {
+  for (const cb of stateListeners) {
+    try { cb(); } catch (_) {}
+  }
+}
 
 if (api && api.onSmtcPlayerState) {
   api.onSmtcPlayerState((state) => {
     currentPlayerState = state ? { ...state, serverTimestamp: Date.now() } : null;
-    if (updateCallback) updateCallback();
+    notifyStateListeners();
   });
 }
 
@@ -18,7 +24,9 @@ export default {
   isInitialized: false,
 
   onStateChange(cb) {
-    updateCallback = cb;
+    if (typeof cb !== 'function') return () => {};
+    stateListeners.add(cb);
+    return () => stateListeners.delete(cb);
   },
 
   async init() {
@@ -28,7 +36,7 @@ export default {
         const initial = await api.smtcGetState();
         if (initial) {
           currentPlayerState = { ...initial, serverTimestamp: Date.now() };
-          if (updateCallback) updateCallback();
+          notifyStateListeners();
         }
       } catch (_) {}
     }

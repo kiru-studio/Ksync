@@ -1,6 +1,6 @@
 {
   "name": "ksync",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "description": "A zero-auth multi-platform music dock with auto-hide, synced lyrics, CoreAudio routing, and native Windows SMTC controls",
   "main": "main.js",
   "scripts": {
@@ -106,6 +106,10 @@
       {
         "from": "smtc-bridge/bin/Release/net10.0-windows10.0.19041.0/win-x64/publish_compressed/smtc-bridge.exe",
         "to": "smtc-bridge.exe"
+      },
+      {
+        "from": "browser-extension",
+        "to": "browser-extension"
       }
     ],
     "win": {

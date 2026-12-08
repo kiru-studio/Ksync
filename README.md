@@ -22,8 +22,8 @@ Get the latest release for **Windows 10 / 11 (64-bit)**:
 
 | Edition | Direct Download | Notes |
 | :--- | :--- | :--- |
-| **Installer** | [**`ksync-Setup-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-Setup-2.6.0.exe) | Recommended. NSIS installer with auto-update support & Start menu integration. |
-| **Portable** | [**`ksync-2.6.0.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.0/ksync-2.6.0.exe) | Single standalone executable. Run anywhere without installing. |
+| **Installer** | [**`ksync-Setup-2.6.1.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.1/ksync-Setup-2.6.1.exe) | Recommended. NSIS installer with auto-update support & Start menu integration. |
+| **Portable** | [**`ksync-2.6.1.exe`**](https://github.com/kiru-studio/Ksync/releases/download/v2.6.1/ksync-2.6.1.exe) | Single standalone executable. Run anywhere without installing. |
 
 > Check the [GitHub Releases](https://github.com/kiru-studio/Ksync/releases) page for release notes and cryptographic checksums (`SHA256SUMS.txt`).
 
@@ -33,6 +33,7 @@ Get the latest release for **Windows 10 / 11 (64-bit)**:
 
 - **Zero-Auth Multi-Platform Engine** — Control playback natively across **Spotify**, **YouTube Music** (Desktop, Pear/YTMDesktop, Chrome/Edge PWA & Web), **Apple Music**, **TIDAL**, **Deezer**, **SoundCloud**, **Amazon Music**, and local media players (**VLC**, **MusicBee**, **foobar2000**, **Plexamp**, **AIMP**) with **zero login, zero API keys, and zero rate limits**.
 - **Native Windows SMTC & CoreAudio Bridge** — Built-in .NET 10 sidecar (`smtc-bridge`) providing instant Play, Pause, Skip, Seek, Shuffle & Repeat controls, per-app WASAPI session volume, and live **Windows CoreAudio Output Device Switching** (Speakers, Headphones, Bluetooth, HDMI).
+- **Zero-Tab Browser & Live Queue Bridge** — Built-in localhost WebSocket bridge (`127.0.0.1:47293`) + unpacked Chromium/Edge extension (`browser-extension/`) and **Pear Desktop** (`127.0.0.1:26538`) local API sync live **YouTube Music / YouTube / Spotify Web** Up Next queues and switch tracks silently in-tab without opening new browser tabs.
 - **Public Catalog Queue & Persistent Local Favorites** — Merges live per-platform Session History with zero-auth Deezer & iTunes album/artist tracklists, plus a persistent local Favorites library (`ksync-favorites.json`) with built-in search.
 - **Smart Auto-Hide Dock, Sidebar & Dynamic Island** — Slides smoothly into view when your cursor approaches the screen edge across single or multi-monitor setups, with **Top Bar**, **Left/Right Sidebar**, and **Floating Dynamic Island** orientations.
 - **Dynamic BPM Audio Visualizer & Interactive Vinyl Art** — Real-time reactive circular spectrum that pulses in sync with track cadence and playback status, with 1-click toggle between cover art and rotating vinyl.
@@ -78,6 +79,7 @@ Distributable installers and portable executables are generated in the `release/
 ```text
 Ksync/
 ├── assets/         # App icons, tray icons, and visual assets
+├── browser-extension/ # Unpacked Chromium/Edge MV3 live queue & silent in-tab bridge
 ├── build/          # Windows installer configuration, scripts & icon files
 ├── scripts/        # Build automation, icon generation & packaging utilities
 ├── smtc-bridge/    # C# / .NET 10 native Windows SMTC & CoreAudio/WASAPI sidecar

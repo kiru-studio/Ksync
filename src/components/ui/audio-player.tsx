@@ -16,6 +16,13 @@ import { cn } from 'cn'
 import { ListMusic, Shuffle, Repeat, Repeat1, Volume2, VolumeX } from 'lucide-react'
 import MarqueeText from '../MarqueeText'
 import CircularAudioVisualizer from '../CircularAudioVisualizer'
+import {
+  DEFAULT_ALBUM_ART,
+  isTrackMatch,
+  resolveTrackPlatform,
+  shouldOfferBridgePrompt,
+  isTrackDirectlyPlayable,
+} from '../../utils/platforms'
 
 const buttonVariants = cva(
   "inline-flex shrink-0 items-center justify-center border-none outline-none select-none transition-all cursor-pointer disabled:pointer-events-none disabled:opacity-40 [&_svg]:pointer-events-none [&_svg]:shrink-0",
@@ -101,6 +108,8 @@ interface AudioPlayerProps extends Omit<React.ComponentProps<'section'>, 'onChan
   lyrics?: LyricItem[]
   currentLyricIndex?: number
   queue?: QueueTrack[]
+  currentTrack?: any
+  bridgeStatus?: any
   onChange?: (time: number) => void
   onToggle?: () => void
   onPrevious?: () => void
@@ -110,7 +119,8 @@ interface AudioPlayerProps extends Omit<React.ComponentProps<'section'>, 'onChan
   onVolumeChange?: (vol: number) => void
   onSystemVolumeChange?: (vol: number) => void
   onSystemMuteToggle?: (muted: boolean) => void
-  onPlayTrack?: (uri: string, index: number, track: any) => void
+  onPlayTrack?: (uri: string, index: number, track: any) => any
+  onSetupBridge?: () => void
   onOutput?: () => void
   subtitle?: string
   title: string
@@ -143,6 +153,8 @@ function AudioPlayer({
   lyrics = [],
   currentLyricIndex = -1,
   queue = [],
+  currentTrack = null,
+  bridgeStatus = null,
   onChange,
   onToggle,
   onPrevious,
@@ -153,6 +165,7 @@ function AudioPlayer({
   onSystemVolumeChange,
   onSystemMuteToggle,
   onPlayTrack,
+  onSetupBridge,
   onOutput,
   subtitle,
   title,
@@ -161,11 +174,39 @@ function AudioPlayer({
   // -------------------------------------------------------------
   // 1. Spotify In-App Volume Control State & Handlers
   // -------------------------------------------------------------
+  const [bridgePromptActive, setBridgePromptActive] = useState(false)
+  const bridgePromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+    return () => {
+      if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current)
+    }
+  }, [])
+
+  const triggerBridgePrompt = useCallback(() => {
+    setBridgePromptActive(true)
+    if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current)
+    bridgePromptTimerRef.current = setTimeout(() => setBridgePromptActive(false), 2600)
+  }, [])
+
+  const activePlatform = resolveTrackPlatform(currentTrack, null)
+  const offerBridgeBar = shouldOfferBridgePrompt(activePlatform, bridgeStatus)
+
+  const handleQueueRowClick = useCallback(
+    async (qTrack: any, queueOffset: number) => {
+      if (!onPlayTrack) return
+      const res = await onPlayTrack(qTrack.uri || qTrack.sourceUrl || '', queueOffset, qTrack)
+      if (res?.needsBridge) {
+        triggerBridgePrompt()
+      }
+    },
+    [onPlayTrack, triggerBridgePrompt]
+  )
+
   const [localSpotifyVolume, setLocalSpotifyVolume] = useState(() => {
-    if (typeof volume === 'number' && volume > 0) return volume
+    if (typeof volume === 'number' && volume >= 0) return volume
     try {
       const saved = localStorage.getItem('ksync_last_volume')
-      if (saved !== null && !isNaN(Number(saved)) && Number(saved) > 0) return Number(saved)
+      if (saved !== null && !isNaN(Number(saved)) && Number(saved) >= 0) return Number(saved)
     } catch (_) {}
     return 50
   })
@@ -262,8 +303,9 @@ function AudioPlayer({
     triggerSpotifyInteraction()
 
     const calcVol = (clientX: number) => {
-      if (!spotifyTrackRef.current) return localSpotifyVolume
+      if (!spotifyTrackRef.current) return latestSpotifyVolRef.current
       const rect = spotifyTrackRef.current.getBoundingClientRect()
+      if (!rect || rect.width <= 0) return latestSpotifyVolRef.current
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width))
       return Math.round((clickX / rect.width) * 100)
     }
@@ -272,19 +314,22 @@ function AudioPlayer({
     dispatchSpotifyVolume(startVol, true)
 
     const onPointerMove = (me: PointerEvent) => {
-      dispatchSpotifyVolume(calcVol(me.clientX), true)
+      dispatchSpotifyVolume(calcVol(me.clientX), false)
     }
 
-    const onPointerUp = () => {
+    const onPointerUp = (ue: PointerEvent) => {
       setIsSpotifyDragging(false)
       setIsSpotifyInteracting(false)
+      dispatchSpotifyVolume(calcVol(ue.clientX), true)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
     }
 
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
-  }, [localSpotifyVolume, dispatchSpotifyVolume, triggerSpotifyInteraction])
+    window.addEventListener('pointercancel', onPointerUp)
+  }, [dispatchSpotifyVolume, triggerSpotifyInteraction])
 
   const isSpotifyActive = isSpotifyHovered || isSpotifyDragging || isSpotifyInteracting
 
@@ -292,10 +337,10 @@ function AudioPlayer({
   // 2. Windows Master System Volume Control State & Handlers
   // -------------------------------------------------------------
   const [localSysVolume, setLocalSysVolume] = useState(() => {
-    if (typeof systemVolume === 'number' && systemVolume > 0) return systemVolume
+    if (typeof systemVolume === 'number' && systemVolume >= 0) return systemVolume
     try {
       const saved = localStorage.getItem('ksync_last_system_volume')
-      if (saved !== null && !isNaN(Number(saved)) && Number(saved) > 0) return Number(saved)
+      if (saved !== null && !isNaN(Number(saved)) && Number(saved) >= 0) return Number(saved)
     } catch (_) {}
     return 50
   })
@@ -404,8 +449,9 @@ function AudioPlayer({
     triggerSysInteraction()
 
     const calcVol = (clientX: number) => {
-      if (!sysTrackRef.current) return localSysVolume
+      if (!sysTrackRef.current) return latestSysVolRef.current
       const rect = sysTrackRef.current.getBoundingClientRect()
+      if (!rect || rect.width <= 0) return latestSysVolRef.current
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width))
       return Math.round((clickX / rect.width) * 100)
     }
@@ -414,19 +460,34 @@ function AudioPlayer({
     dispatchSysVolume(startVol, true)
 
     const onPointerMove = (me: PointerEvent) => {
-      dispatchSysVolume(calcVol(me.clientX), true)
+      dispatchSysVolume(calcVol(me.clientX), false)
     }
 
-    const onPointerUp = () => {
+    const onPointerUp = (ue: PointerEvent) => {
       setIsSysDragging(false)
       setIsSysInteracting(false)
+      dispatchSysVolume(calcVol(ue.clientX), true)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
     }
 
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
-  }, [localSysVolume, dispatchSysVolume, triggerSysInteraction])
+    window.addEventListener('pointercancel', onPointerUp)
+  }, [dispatchSysVolume, triggerSysInteraction])
+
+  useEffect(() => {
+    return () => {
+      if (spotifyTimeoutRef.current) clearTimeout(spotifyTimeoutRef.current)
+      if (spotifyInteractionTimerRef.current) clearTimeout(spotifyInteractionTimerRef.current)
+      if (spotifyThrottleRef.current) clearTimeout(spotifyThrottleRef.current)
+      if (sysTimeoutRef.current) clearTimeout(sysTimeoutRef.current)
+      if (sysInteractionTimerRef.current) clearTimeout(sysInteractionTimerRef.current)
+      if (sysThrottleRef.current) clearTimeout(sysThrottleRef.current)
+      if (queueTimeoutRef.current) clearTimeout(queueTimeoutRef.current)
+    }
+  }, [])
 
   const isEffectiveSysMuted = isSysMutedState || localSysVolume === 0
   const isSysActive = isSysHovered || isSysDragging || isSysInteracting
@@ -524,6 +585,7 @@ function AudioPlayer({
     const calcSeek = (clientX: number) => {
       if (!seekTrackRef.current) return currentTime
       const rect = seekTrackRef.current.getBoundingClientRect()
+      if (!rect || rect.width <= 0) return currentTime
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width))
       const pct = (clickX / rect.width) * 100
       setHoverPercent(pct)
@@ -540,14 +602,17 @@ function AudioPlayer({
       setIsSeekDragging(false)
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
     }
     window.addEventListener('pointermove', onPointerMove)
     window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerUp)
   }
 
   const handleSeekMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!duration) return
     const rect = e.currentTarget.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return
     const x = Math.max(0, Math.min(e.clientX - rect.left, rect.width))
     const pct = (x / rect.width) * 100
     setHoverPercent(pct)
@@ -583,6 +648,12 @@ function AudioPlayer({
             isPlaying ? "is-playing" : "is-paused"
           )}
           onClick={toggleCircleArt}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              toggleCircleArt()
+            }
+          }}
           role="button"
           tabIndex={0}
           aria-label={isCircleArt ? "Switch to standard album art" : "Switch to rotating circular vinyl art"}
@@ -627,7 +698,7 @@ function AudioPlayer({
                 className="art-img art-img-current"
                 onError={(e) => {
                   // @ts-ignore
-                  e.target.src = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&auto=format&fit=crop&q=80';
+                  e.target.src = DEFAULT_ALBUM_ART;
                 }}
               />
             ) : (
@@ -1050,20 +1121,56 @@ function AudioPlayer({
               </span>
             )}
           </div>
-          <span className="text-[10px] text-white/40 italic">Click song to play</span>
+          <span className="text-[10px] text-white/40 italic">
+            {offerBridgeBar ? 'Bridge required for upcoming' : 'Click song to play'}
+          </span>
         </div>
 
+        {(offerBridgeBar || bridgePromptActive) && (
+          <div
+            className={cn(
+              'mb-1.5 flex items-center justify-between gap-2 rounded-lg border px-2 py-1 text-[10.5px] transition-all shrink-0',
+              bridgePromptActive
+                ? 'border-[var(--accent,#1db954)] bg-[rgba(29,185,84,0.16)] text-white shadow-[0_0_12px_rgba(29,185,84,0.25)]'
+                : 'border-white/10 bg-white/[0.04] text-white/75'
+            )}
+          >
+            <span className="truncate">Connect Browser Bridge for silent 1-click play</span>
+            {onSetupBridge && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onSetupBridge()
+                }}
+                className="shrink-0 rounded-md bg-[var(--accent,#1db954)] px-2 py-0.5 text-[10px] font-semibold text-black hover:brightness-110 cursor-pointer"
+              >
+                Setup
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Scrollable list of upcoming tracks */}
-        <div className="flex-1 overflow-y-auto space-y-1 pr-1 custom-scroll">
-          {queue.length > 0 ? (
-            queue.map((qTrack, i) => {
+        <div
+          className="flex-1 overflow-y-auto space-y-1 pr-1 custom-scroll"
+          onWheel={(e) => e.stopPropagation()}
+        >
+          {queue.length > 0 ? (() => {
+            const currentIdx = queue.findIndex((t) => !!t.isCurrent || isTrackMatch(t, currentTrack || title))
+            return queue.map((qTrack, i) => {
               const durMs = qTrack.durationMs || qTrack.duration_ms || 0
-              const isCur = !!qTrack.isCurrent || ((qTrack.title || qTrack.name) && (qTrack.title || qTrack.name) === title)
+              const isCur = !!qTrack.isCurrent || isTrackMatch(qTrack, currentTrack || title)
+              const queueOffset = isCur ? 0 : (currentIdx !== -1 ? i - currentIdx : i + 1)
+              const isPlayable = isTrackDirectlyPlayable(qTrack, currentTrack || title, queue, bridgeStatus)
               return (
                 <div
                   key={qTrack.id || i}
-                  onClick={() => onPlayTrack && onPlayTrack(qTrack.uri || qTrack.sourceUrl || '', isCur ? 0 : i + 1, qTrack)}
-                  className="flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-white/10 cursor-pointer text-xs transition-colors group/item"
+                  onClick={() => handleQueueRowClick(qTrack, queueOffset)}
+                  className={cn(
+                    'flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-white/10 cursor-pointer text-xs transition-colors group/item',
+                    !isPlayable && 'opacity-75'
+                  )}
                 >
                   <span className="text-white/40 text-[10px] w-4 font-mono text-center group-hover/item:text-[var(--accent,#1db954)]">
                     {i + 1}
@@ -1076,6 +1183,14 @@ function AudioPlayer({
                       {qTrack.artist || appLabel}
                     </span>
                   </div>
+                  {!isPlayable && !isCur && (
+                    <span
+                      className="text-[9.5px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded bg-white/10 text-white/55 border border-white/10 shrink-0"
+                      title="Connect Browser Bridge for silent playback"
+                    >
+                      Preview
+                    </span>
+                  )}
                   {durMs > 0 && (
                     <span className="text-white/40 text-[10.5px] font-mono shrink-0">
                       {Math.floor(durMs / 60000)}:{Math.floor((durMs % 60000) / 1000).toString().padStart(2, '0')}
@@ -1084,7 +1199,7 @@ function AudioPlayer({
                 </div>
               )
             })
-          ) : (
+          })() : (
             <div className="flex flex-col items-center justify-center h-full text-white/40 text-xs py-4">
               <ListMusic className="size-5 mb-1 opacity-50" />
               <span>No upcoming tracks in queue</span>

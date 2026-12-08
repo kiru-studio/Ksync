@@ -9,7 +9,7 @@ const path = require('path');
 const SETTINGS_FILE = 'ksync-settings.json';
 
 const DEFAULT_SETTINGS = {
-  version: '2.6.0',
+  version: '2.6.1',
   audio: {
     lastSystemVolume: null,
     lastSystemMuted: false,
@@ -218,13 +218,14 @@ function loadSettings() {
       const raw = fs.readFileSync(filePath, 'utf8');
       const parsed = JSON.parse(raw);
       cachedSettings = deepMerge(DEFAULT_SETTINGS, parsed);
-      // Migrate legacy 8px triggerDistance to 1px (exact edge reveal)
-      if (cachedSettings.position && (cachedSettings.position.triggerDistance === 8 || cachedSettings.position.triggerDistance === undefined)) {
-        cachedSettings.position.triggerDistance = 1;
-      }
-      // Migrate multi-display targetDisplay to 'all' so dock spans all available displays by default
-      if (cachedSettings.position && (cachedSettings.position.targetDisplay === 'primary' || !cachedSettings.position.targetDisplay)) {
-        cachedSettings.position.targetDisplay = 'all';
+      // Only fill missing fields without overwriting explicit user selections (like 8px or 'primary')
+      if (cachedSettings.position) {
+        if (typeof cachedSettings.position.triggerDistance !== 'number' || !Number.isFinite(cachedSettings.position.triggerDistance)) {
+          cachedSettings.position.triggerDistance = DEFAULT_SETTINGS.position.triggerDistance;
+        }
+        if (!cachedSettings.position.targetDisplay) {
+          cachedSettings.position.targetDisplay = DEFAULT_SETTINGS.position.targetDisplay;
+        }
       }
       return cachedSettings;
     }
@@ -242,6 +243,7 @@ function saveSettings(partial) {
   // Debounced write to avoid disk thrashing
   if (saveTimeout) clearTimeout(saveTimeout);
   saveTimeout = setTimeout(() => {
+    saveTimeout = null;
     try {
       const filePath = getSettingsPath();
       fs.writeFileSync(filePath, JSON.stringify(cachedSettings, null, 2), 'utf8');
@@ -254,7 +256,27 @@ function saveSettings(partial) {
   return cachedSettings;
 }
 
+function flushSettings() {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+    if (cachedSettings) {
+      try {
+        const filePath = getSettingsPath();
+        fs.writeFileSync(filePath, JSON.stringify(cachedSettings, null, 2), 'utf8');
+        console.log('[SettingsStore] Settings flushed to disk');
+      } catch (err) {
+        console.error('[SettingsStore] Failed to flush settings:', err.message);
+      }
+    }
+  }
+}
+
 function resetSettings() {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
   cachedSettings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
   try {
     const filePath = getSettingsPath();
@@ -270,6 +292,7 @@ function resetSettings() {
 module.exports = {
   loadSettings,
   saveSettings,
+  flushSettings,
   resetSettings,
   DEFAULT_SETTINGS,
 };

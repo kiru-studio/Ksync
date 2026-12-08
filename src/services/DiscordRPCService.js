@@ -34,6 +34,8 @@ class DiscordRPCService {
     this.throttleTimer = null;
     this.currentTrackData = null;
     this.trackCache = new Map();
+    this.maxCacheEntries = 300;
+    this.negativeCacheTtlMs = 5 * 60 * 1000;
 
     if (this.enabled) {
       this.connect();
@@ -46,6 +48,35 @@ class DiscordRPCService {
     const mins = Math.floor(totalSec / 60);
     const secs = totalSec % 60;
     return `${mins}:${secs.toString().padStart(2, '0')}`;
+  }
+
+  getTrackCache(cacheKey) {
+    if (!cacheKey || !this.trackCache.has(cacheKey)) return null;
+    const entry = this.trackCache.get(cacheKey);
+    if (entry && entry._isFallback && (Date.now() - entry._cachedAt > this.negativeCacheTtlMs)) {
+      this.trackCache.delete(cacheKey);
+      return null;
+    }
+    if (!entry) return null;
+    const { _cachedAt, _isFallback, ...clean } = entry;
+    return clean;
+  }
+
+  setTrackCache(cacheKey, value, isFallback = false) {
+    if (!cacheKey) return;
+    if (this.trackCache.has(cacheKey)) {
+      this.trackCache.delete(cacheKey);
+    } else if (this.trackCache.size >= this.maxCacheEntries) {
+      const oldestKey = this.trackCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.trackCache.delete(oldestKey);
+      }
+    }
+    this.trackCache.set(cacheKey, {
+      ...value,
+      _cachedAt: Date.now(),
+      _isFallback: Boolean(isFallback),
+    });
   }
 
   async resolveTrackDetails(title, artist, album, currentArt, trackId) {
@@ -63,8 +94,9 @@ class DiscordRPCService {
     const searchUrl = `https://open.spotify.com/search/${encodeURIComponent(`${title} ${artist || ''}`.trim())}`;
 
     const cacheKey = `${(title || '').toLowerCase().trim()}:::${(artist || '').toLowerCase().trim()}`;
-    if (this.trackCache.has(cacheKey)) {
-      return this.trackCache.get(cacheKey);
+    const cachedHit = this.getTrackCache(cacheKey);
+    if (cachedHit) {
+      return cachedHit;
     }
 
     // Strategy 1: Zero-auth public CatalogService (Deezer + iTunes with TTL cache)
@@ -80,7 +112,7 @@ class DiscordRPCService {
             trackId: null,
           };
           if (resObj.albumArt) {
-            this.trackCache.set(cacheKey, resObj);
+            this.setTrackCache(cacheKey, resObj);
             return resObj;
           }
         }
@@ -117,7 +149,7 @@ class DiscordRPCService {
                 album: hit?.collectionName || album,
                 trackId: null,
               };
-              this.trackCache.set(cacheKey, resObj);
+              this.setTrackCache(cacheKey, resObj);
               return resObj;
             }
           }
@@ -145,7 +177,7 @@ class DiscordRPCService {
             album: hit?.album?.title || album,
             trackId: null,
           };
-          this.trackCache.set(cacheKey, resObj);
+          this.setTrackCache(cacheKey, resObj);
           return resObj;
         }
       }
@@ -159,7 +191,7 @@ class DiscordRPCService {
       album,
       trackId: null,
     };
-    this.trackCache.set(cacheKey, fallback);
+    this.setTrackCache(cacheKey, fallback, !fallback.albumArt && !fallback.releaseUrl);
     return fallback;
   }
 
@@ -260,7 +292,6 @@ class DiscordRPCService {
     this.isConnected = false;
     this.isConnecting = false;
     this.isReady = false;
-    this.pendingActivity = null;
     if (this.socket) {
       try { this.socket.destroy(); } catch (_) {}
       this.socket = null;
@@ -316,7 +347,7 @@ class DiscordRPCService {
     }
 
     const cacheKey = `${(data.title || '').toLowerCase().trim()}:::${(data.artist || '').toLowerCase().trim()}`;
-    const cachedMeta = this.trackCache.get(cacheKey);
+    const cachedMeta = this.getTrackCache(cacheKey);
 
     if (cachedMeta) {
       this.throttleDispatch(data, cachedMeta);
@@ -327,9 +358,10 @@ class DiscordRPCService {
         if (
           resolvedMeta &&
           this.currentTrackData &&
-          this.currentTrackData.title === data.title
+          this.currentTrackData.title === data.title &&
+          (this.currentTrackData.artist || '') === (data.artist || '')
         ) {
-          this.dispatchActivity(this.currentTrackData, resolvedMeta);
+          this.throttleDispatch(this.currentTrackData, resolvedMeta);
         }
       });
     }
@@ -366,7 +398,7 @@ class DiscordRPCService {
     } = data;
 
     const cacheKey = `${(title || '').toLowerCase().trim()}:::${(artist || '').toLowerCase().trim()}`;
-    const meta = resolvedMeta || this.trackCache.get(cacheKey) || {};
+    const meta = resolvedMeta || this.getTrackCache(cacheKey) || {};
 
     const activePlatform = (platform || 'spotify').toLowerCase();
     const displayPlatformName = appName || (activePlatform === 'ytmusic' ? 'YouTube Music' : activePlatform === 'applemusic' ? 'Apple Music' : activePlatform === 'tidal' ? 'TIDAL' : activePlatform === 'deezer' ? 'Deezer' : activePlatform === 'soundcloud' ? 'SoundCloud' : activePlatform === 'amazonmusic' ? 'Amazon Music' : activePlatform === 'youtube' ? 'YouTube' : 'Spotify');
@@ -494,13 +526,25 @@ class DiscordRPCService {
   setEnabled(enabled) {
     this.enabled = !!enabled;
     if (!this.enabled) {
-      this.clearActivity();
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.throttleTimer) {
+        clearTimeout(this.throttleTimer);
+        this.throttleTimer = null;
+      }
+      this.pendingActivity = null;
+      if (this.isConnected && this.isReady) {
+        this.clearActivity();
+      }
       if (this.socket) {
         try { this.socket.destroy(); } catch (_) {}
         this.socket = null;
       }
       this.isConnected = false;
       this.isConnecting = false;
+      this.isReady = false;
     } else {
       this.connect();
     }

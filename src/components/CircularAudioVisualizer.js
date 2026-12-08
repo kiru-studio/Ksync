@@ -85,6 +85,7 @@ export default function CircularAudioVisualizer({
   const bpmRef = useRef(bpm || 120);
   const progressRef = useRef(progress || 0);
   const discRadiusRef = useRef(discRadius);
+  const wakeLoopRef = useRef(null);
 
   useEffect(() => {
     discRadiusRef.current = discRadius;
@@ -92,6 +93,9 @@ export default function CircularAudioVisualizer({
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
+    if (isPlaying && wakeLoopRef.current) {
+      wakeLoopRef.current();
+    }
   }, [isPlaying]);
 
   useEffect(() => {
@@ -147,9 +151,26 @@ export default function CircularAudioVisualizer({
     updateColors();
     measureDiscRadius();
 
-    window.addEventListener('resize', measureDiscRadius);
+    const scheduleFrame = () => {
+      if (!animFrameRef.current) {
+        lastTime = performance.now();
+        animFrameRef.current = requestAnimationFrame(render);
+      }
+    };
+
+    const handleWake = () => {
+      updateColors();
+      measureDiscRadius();
+      scheduleFrame();
+    };
+    wakeLoopRef.current = scheduleFrame;
+
+    window.addEventListener('resize', handleWake);
+    window.addEventListener('ksync:accent-changed', handleWake);
+    window.addEventListener('storage', handleWake);
 
     const render = (now) => {
+      animFrameRef.current = null;
       const activePlaying = isPlayingRef.current;
       const wasPlaying = prevPlayingRef.current;
 
@@ -277,6 +298,7 @@ export default function CircularAudioVisualizer({
         ctx.shadowBlur = 2;
       }
 
+      let isSettled = !activePlaying;
       for (let i = 0; i < barCount; i++) {
         // Uniform circular distribution
         const angle = (i / barCount) * (Math.PI * 2) - Math.PI / 2; // Starts from top (12 o'clock)
@@ -312,6 +334,9 @@ export default function CircularAudioVisualizer({
         const diff = targetH - heights[i];
         const lerpFactor = diff > 0 ? 0.42 : 0.18;
         heights[i] += diff * lerpFactor;
+        if (!activePlaying && Math.abs(heights[i] - baseH) > 0.05) {
+          isSettled = false;
+        }
 
         const currentH = heights[i];
         const rOuter = rInner + currentH;
@@ -329,14 +354,19 @@ export default function CircularAudioVisualizer({
 
       ctx.restore();
 
-      // Always request next frame so the loop is never halted on pause/play
-      animFrameRef.current = requestAnimationFrame(render);
+      // Keep animating while playing or while paused bars decay smoothly to idle resting state
+      if (activePlaying || !isSettled) {
+        animFrameRef.current = requestAnimationFrame(render);
+      }
     };
 
     animFrameRef.current = requestAnimationFrame(render);
 
     return () => {
-      window.removeEventListener('resize', measureDiscRadius);
+      wakeLoopRef.current = null;
+      window.removeEventListener('resize', handleWake);
+      window.removeEventListener('ksync:accent-changed', handleWake);
+      window.removeEventListener('storage', handleWake);
       if (animFrameRef.current) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;

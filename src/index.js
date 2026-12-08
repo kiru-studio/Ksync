@@ -20,6 +20,11 @@ function Root() {
     return () => window.removeEventListener('hashchange', handleHash);
   }, []);
 
+  const isPeekView =
+    currentHash === '#peek' ||
+    (typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('view') === 'peek');
+
   if (currentHash === '#settings') {
     return (
       <SettingsProvider>
@@ -28,8 +33,12 @@ function Root() {
     );
   }
 
-  if (currentHash === '#peek') {
-    return <DynamicIslandPeek />;
+  if (isPeekView) {
+    return (
+      <SettingsProvider>
+        <DynamicIslandPeek />
+      </SettingsProvider>
+    );
   }
 
   return (

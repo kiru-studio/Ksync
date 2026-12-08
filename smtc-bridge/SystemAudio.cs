@@ -158,7 +158,7 @@ namespace smtc_bridge
         [PreserveSig] int UnregisterDuckNotification(IntPtr duckNotification);
     }
 
-    [Guid("E2F5EE11-07C5-4DC4-B584-26347A22F324"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IAudioSessionEnumerator
     {
         [PreserveSig] int GetCount(out int SessionCount);
@@ -179,18 +179,18 @@ namespace smtc_bridge
         [PreserveSig] int UnregisterAudioSessionNotification(IntPtr NewNotifications);
     }
 
-    [Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C37"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    internal interface IAudioSessionControl2 : IAudioSessionControl
+    [Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioSessionControl2
     {
-        [PreserveSig] new int GetState(out int pRetVal);
-        [PreserveSig] new int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
-        [PreserveSig] new int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, IntPtr EventContext);
-        [PreserveSig] new int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
-        [PreserveSig] new int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string Value, IntPtr EventContext);
-        [PreserveSig] new int GetGroupingParam(out Guid pRetVal);
-        [PreserveSig] new int SetGroupingParam(ref Guid Override, IntPtr EventContext);
-        [PreserveSig] new int RegisterAudioSessionNotification(IntPtr NewNotifications);
-        [PreserveSig] new int UnregisterAudioSessionNotification(IntPtr NewNotifications);
+        [PreserveSig] int GetState(out int pRetVal);
+        [PreserveSig] int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+        [PreserveSig] int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, IntPtr EventContext);
+        [PreserveSig] int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+        [PreserveSig] int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string Value, IntPtr EventContext);
+        [PreserveSig] int GetGroupingParam(out Guid pRetVal);
+        [PreserveSig] int SetGroupingParam(ref Guid Override, IntPtr EventContext);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr NewNotifications);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr NewNotifications);
 
         [PreserveSig] int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
         [PreserveSig] int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
@@ -327,8 +327,14 @@ namespace smtc_bridge
         private static bool _lastReportedMute = false;
         private static DateTime _lastManualDeviceSwitchUtc = DateTime.MinValue;
         private static string _lastDevicesSignature = "";
-        private static readonly Dictionary<string, HashSet<uint>> _knownPidsByProcess = new Dictionary<string, HashSet<uint>>(StringComparer.OrdinalIgnoreCase);
-        private static readonly Dictionary<string, DateTime> _lastPidScanByProcess = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        private static void SafeReleaseCom(object? comObj)
+        {
+            if (comObj != null && Marshal.IsComObject(comObj))
+            {
+                try { Marshal.ReleaseComObject(comObj); } catch { }
+            }
+        }
 
         internal static void WriteJson<T>(T payload)
         {
@@ -357,14 +363,41 @@ namespace smtc_bridge
             }
         }
 
+        public static void Shutdown()
+        {
+            lock (_syncRoot)
+            {
+                try
+                {
+                    ReleaseEndpointVolumeLocked();
+                    if (_deviceEnumerator != null && _notificationClient != null)
+                    {
+                        try { _deviceEnumerator.UnregisterEndpointNotificationCallback(_notificationClient); } catch { }
+                    }
+                    _notificationClient = null;
+                    SafeReleaseCom(_deviceEnumerator);
+                    _deviceEnumerator = null;
+                }
+                catch { }
+            }
+        }
+
+        private static IMMDeviceEnumerator? EnsureEnumeratorLocked()
+        {
+            if (_deviceEnumerator == null)
+            {
+                _deviceEnumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
+            }
+            return _deviceEnumerator;
+        }
+
         private static void EnsureNotificationClient()
         {
             if (_notificationClient != null) return;
 
-            var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
+            var enumerator = EnsureEnumeratorLocked();
             if (enumerator == null) return;
 
-            _deviceEnumerator = enumerator;
             _notificationClient = new AudioDeviceNotificationClient(
                 onDefaultChanged: () =>
                 {
@@ -400,7 +433,7 @@ namespace smtc_bridge
                     });
                 });
 
-            _deviceEnumerator.RegisterEndpointNotificationCallback(_notificationClient);
+            enumerator.RegisterEndpointNotificationCallback(_notificationClient);
         }
 
         private static void RebindEndpointVolume()
@@ -420,6 +453,7 @@ namespace smtc_bridge
                 try { _endpointVolume.UnregisterControlChangeNotify(_callback); } catch { }
             }
             _callback = null;
+            SafeReleaseCom(_endpointVolume);
             _endpointVolume = null;
         }
 
@@ -427,31 +461,44 @@ namespace smtc_bridge
         {
             if (_endpointVolume != null) return;
 
-            var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
-            if (enumerator == null) return;
-
-            int hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out IMMDevice? dev);
-            if (hr != 0 || dev == null)
+            IMMDevice? dev = null;
+            try
             {
-                hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out dev);
+                var enumerator = EnsureEnumeratorLocked();
+                if (enumerator == null) return;
+
+                int hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out dev);
+                if (hr != 0 || dev == null)
+                {
+                    SafeReleaseCom(dev);
+                    dev = null;
+                    hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out dev);
+                }
+                if (hr != 0 || dev == null) return;
+
+                var iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
+                if (hr != 0 || iface == null) return;
+
+                _endpointVolume = (IAudioEndpointVolume)iface;
+
+                _callback = new AudioEndpointVolumeCallback(OnVolumeNotification);
+                _endpointVolume.RegisterControlChangeNotify(_callback);
             }
-            if (hr != 0 || dev == null) return;
-
-            var iid = typeof(IAudioEndpointVolume).GUID;
-            hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
-            if (hr != 0 || iface == null) return;
-
-            _endpointVolume = (IAudioEndpointVolume)iface;
-
-            _callback = new AudioEndpointVolumeCallback(OnVolumeNotification);
-            _endpointVolume.RegisterControlChangeNotify(_callback);
+            finally
+            {
+                SafeReleaseCom(dev);
+            }
         }
 
         private static void OnVolumeNotification(int volume, bool isMuted)
         {
-            if (volume == _lastReportedVolume && isMuted == _lastReportedMute) return;
-            _lastReportedVolume = volume;
-            _lastReportedMute = isMuted;
+            lock (_syncRoot)
+            {
+                if (volume == _lastReportedVolume && isMuted == _lastReportedMute) return;
+                _lastReportedVolume = volume;
+                _lastReportedMute = isMuted;
+            }
 
             WriteJson(new
             {
@@ -492,72 +539,93 @@ namespace smtc_bridge
             var devices = new List<AudioDeviceInfo>();
             lock (_syncRoot)
             {
+                IMMDeviceEnumerator? enumerator = null;
+                IMMDevice? defaultDev = null;
+                IMMDevice? consoleDev = null;
+                IMMDeviceCollection? collection = null;
                 try
                 {
-                    var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
+                    enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
                     if (enumerator == null) return devices;
 
                     string? defaultId = null;
-                    if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out IMMDevice? defaultDev) == 0 && defaultDev != null)
+                    if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out defaultDev) == 0 && defaultDev != null)
                     {
                         defaultDev.GetId(out defaultId);
                     }
-                    else if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out IMMDevice? consoleDev) == 0 && consoleDev != null)
+                    else if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out consoleDev) == 0 && consoleDev != null)
                     {
                         consoleDev.GetId(out defaultId);
                     }
 
-                    int hr = enumerator.EnumAudioEndpoints(ERender, DeviceStateActive, out IMMDeviceCollection? collection);
+                    int hr = enumerator.EnumAudioEndpoints(ERender, DeviceStateActive, out collection);
                     if (hr != 0 || collection == null) return devices;
 
                     if (collection.GetCount(out uint count) != 0) return devices;
 
                     for (uint i = 0; i < count; i++)
                     {
-                        if (collection.Item(i, out IMMDevice? dev) != 0 || dev == null) continue;
-
-                        if (dev.GetId(out string? id) != 0 || string.IsNullOrWhiteSpace(id)) continue;
-
-                        string friendlyName = "";
-                        int formFactor = -1;
-                        string enumeratorName = "";
-
-                        if (dev.OpenPropertyStore(StgmRead, out IPropertyStore? props) == 0 && props != null)
+                        IMMDevice? dev = null;
+                        IPropertyStore? props = null;
+                        try
                         {
-                            friendlyName = ReadStringProperty(props, PKEY_Device_FriendlyName) ?? "";
-                            if (string.IsNullOrWhiteSpace(friendlyName))
+                            if (collection.Item(i, out dev) != 0 || dev == null) continue;
+
+                            if (dev.GetId(out string? id) != 0 || string.IsNullOrWhiteSpace(id)) continue;
+
+                            string friendlyName = "";
+                            int formFactor = -1;
+                            string enumeratorName = "";
+
+                            if (dev.OpenPropertyStore(StgmRead, out props) == 0 && props != null)
                             {
-                                string desc = ReadStringProperty(props, PKEY_Device_DeviceDesc) ?? "";
-                                string ifaceName = ReadStringProperty(props, PKEY_DeviceInterface_FriendlyName) ?? "";
-                                friendlyName = (!string.IsNullOrWhiteSpace(desc) && !string.IsNullOrWhiteSpace(ifaceName))
-                                    ? $"{desc} ({ifaceName})"
-                                    : (!string.IsNullOrWhiteSpace(desc) ? desc : ifaceName);
+                                friendlyName = ReadStringProperty(props, PKEY_Device_FriendlyName) ?? "";
+                                if (string.IsNullOrWhiteSpace(friendlyName))
+                                {
+                                    string desc = ReadStringProperty(props, PKEY_Device_DeviceDesc) ?? "";
+                                    string ifaceName = ReadStringProperty(props, PKEY_DeviceInterface_FriendlyName) ?? "";
+                                    friendlyName = (!string.IsNullOrWhiteSpace(desc) && !string.IsNullOrWhiteSpace(ifaceName))
+                                        ? $"{desc} ({ifaceName})"
+                                        : (!string.IsNullOrWhiteSpace(desc) ? desc : ifaceName);
+                                }
+
+                                formFactor = ReadIntProperty(props, PKEY_AudioEndpoint_FormFactor, -1);
+                                enumeratorName = ReadStringProperty(props, PKEY_Device_EnumeratorName) ?? "";
                             }
 
-                            formFactor = ReadIntProperty(props, PKEY_AudioEndpoint_FormFactor, -1);
-                            enumeratorName = ReadStringProperty(props, PKEY_Device_EnumeratorName) ?? "";
+                            if (string.IsNullOrWhiteSpace(friendlyName))
+                            {
+                                friendlyName = "Audio Output";
+                            }
+
+                            bool isDefault = !string.IsNullOrWhiteSpace(defaultId) &&
+                                             string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase);
+
+                            devices.Add(new AudioDeviceInfo
+                            {
+                                Id = id,
+                                Name = friendlyName,
+                                Type = DetectDeviceType(friendlyName, formFactor, enumeratorName),
+                                IsDefault = isDefault
+                            });
                         }
-
-                        if (string.IsNullOrWhiteSpace(friendlyName))
+                        finally
                         {
-                            friendlyName = "Audio Output";
+                            SafeReleaseCom(props);
+                            SafeReleaseCom(dev);
                         }
-
-                        bool isDefault = !string.IsNullOrWhiteSpace(defaultId) &&
-                                         string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase);
-
-                        devices.Add(new AudioDeviceInfo
-                        {
-                            Id = id,
-                            Name = friendlyName,
-                            Type = DetectDeviceType(friendlyName, formFactor, enumeratorName),
-                            IsDefault = isDefault
-                        });
                     }
                 }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"[SystemAudio] GetAudioDevices error: {ex.Message}");
+                }
+                finally
+                {
+                    SafeReleaseCom(collection);
+                    SafeReleaseCom(consoleDev);
+                    SafeReleaseCom(defaultDev);
+                    SafeReleaseCom(enumerator);
                 }
             }
 
@@ -607,9 +675,10 @@ namespace smtc_bridge
 
             lock (_syncRoot)
             {
+                IPolicyConfig? policyConfig = null;
                 try
                 {
-                    var policyConfig = new PolicyConfigClientComObject() as IPolicyConfig;
+                    policyConfig = new PolicyConfigClientComObject() as IPolicyConfig;
                     if (policyConfig == null)
                     {
                         Console.Error.WriteLine("[SystemAudio] PolicyConfigClient unavailable.");
@@ -638,6 +707,10 @@ namespace smtc_bridge
                 {
                     Console.Error.WriteLine($"[SystemAudio] SetDefaultAudioDevice error: {ex.Message}");
                     return false;
+                }
+                finally
+                {
+                    SafeReleaseCom(policyConfig);
                 }
             }
         }
@@ -797,6 +870,138 @@ namespace smtc_bridge
             }
         }
 
+        private static List<(IMMDevice Device, bool IsDefault)> GetRenderEndpointsOrdered(IMMDeviceEnumerator enumerator)
+        {
+            var result = new List<(IMMDevice Device, bool IsDefault)>();
+            string? defaultId = null;
+
+            if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out IMMDevice? defaultDev) == 0 && defaultDev != null)
+            {
+                defaultDev.GetId(out defaultId);
+                result.Add((defaultDev, true));
+            }
+            else
+            {
+                SafeReleaseCom(defaultDev);
+                if (enumerator.GetDefaultAudioEndpoint(ERender, ERoleConsole, out IMMDevice? consoleDev) == 0 && consoleDev != null)
+                {
+                    consoleDev.GetId(out defaultId);
+                    result.Add((consoleDev, true));
+                }
+                else
+                {
+                    SafeReleaseCom(consoleDev);
+                }
+            }
+
+            IMMDeviceCollection? collection = null;
+            try
+            {
+                if (enumerator.EnumAudioEndpoints(ERender, DeviceStateActive, out collection) == 0 &&
+                    collection != null &&
+                    collection.GetCount(out uint count) == 0)
+                {
+                    for (uint i = 0; i < count; i++)
+                    {
+                        if (collection.Item(i, out IMMDevice? dev) != 0 || dev == null)
+                        {
+                            SafeReleaseCom(dev);
+                            continue;
+                        }
+                        if (dev.GetId(out string? id) == 0 &&
+                            !string.IsNullOrWhiteSpace(id) &&
+                            !string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            result.Add((dev, false));
+                        }
+                        else
+                        {
+                            SafeReleaseCom(dev);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                SafeReleaseCom(collection);
+            }
+
+            return result;
+        }
+
+        private static string ResolveProcessName(uint pid, Dictionary<uint, string> pidNames)
+        {
+            if (pid == 0) return "";
+            if (pidNames.TryGetValue(pid, out var cached)) return cached;
+
+            string name = "";
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                name = proc.ProcessName ?? "";
+            }
+            catch { }
+
+            pidNames[pid] = name;
+            return name;
+        }
+
+        private static int MatchSessionCandidateIndex(
+            string procName,
+            string sessionIdent,
+            string instanceIdent,
+            string[] processNames)
+        {
+            for (int i = 0; i < processNames.Length; i++)
+            {
+                string candidate = (processNames[i] ?? "").Trim();
+                if (string.IsNullOrEmpty(candidate)) continue;
+
+                if (!string.IsNullOrEmpty(procName))
+                {
+                    if (procName.Equals(candidate, StringComparison.OrdinalIgnoreCase) ||
+                        (candidate.Length >= 3 && procName.StartsWith(candidate, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return i;
+                    }
+                }
+
+                if (candidate.Length >= 4)
+                {
+                    if (IdentifierMatchesCandidate(sessionIdent, candidate) ||
+                        IdentifierMatchesCandidate(instanceIdent, candidate))
+                    {
+                        return i;
+                    }
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool IdentifierMatchesCandidate(string identifier, string candidate)
+        {
+            if (string.IsNullOrEmpty(identifier)) return false;
+
+            if (identifier.Contains($"\\{candidate}.exe", StringComparison.OrdinalIgnoreCase) ||
+                identifier.Contains($"/{candidate}.exe", StringComparison.OrdinalIgnoreCase) ||
+                identifier.Contains($"{candidate}!", StringComparison.OrdinalIgnoreCase) ||
+                identifier.Contains($"{candidate}_", StringComparison.OrdinalIgnoreCase) ||
+                identifier.Contains($"#%b{candidate}", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            // Multi-word or dotted package/exe names (e.g. "YouTube Music", "AppleInc.AppleMusicWin")
+            if ((candidate.Contains(' ') || candidate.Contains('.')) &&
+                identifier.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Control the audio session volume of a specific desktop application (e.g. "Spotify", "chrome", "YouTube Music") via WASAPI.
         /// Works on all Windows devices without requiring platform Web API tokens.
@@ -812,85 +1017,105 @@ namespace smtc_bridge
             if (processNames == null || processNames.Length == 0) return false;
             lock (_syncRoot)
             {
+                IMMDeviceEnumerator? enumerator = null;
+                var endpoints = new List<(IMMDevice Device, bool IsDefault)>();
                 try
                 {
-                    var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
+                    enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
                     if (enumerator == null) return false;
 
-                    int hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out IMMDevice? dev);
-                    if (hr != 0 || dev == null) return false;
+                    endpoints = GetRenderEndpointsOrdered(enumerator);
+                    if (endpoints.Count == 0) return false;
 
-                    var iid = typeof(IAudioSessionManager2).GUID;
-                    hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
-                    if (hr != 0 || iface == null) return false;
-
-                    var mgr = (IAudioSessionManager2)iface;
-                    hr = mgr.GetSessionEnumerator(out IAudioSessionEnumerator? sessionEnum);
-                    if (hr != 0 || sessionEnum == null) return false;
-
-                    sessionEnum.GetCount(out int count);
                     float targetScalar = Math.Clamp(volume / 100f, 0f, 1f);
+                    var pidNames = new Dictionary<uint, string>();
                     bool found = false;
-                    string cacheKey = string.Join("|", processNames).ToLowerInvariant();
-                    if (!_knownPidsByProcess.TryGetValue(cacheKey, out var knownPids))
-                    {
-                        knownPids = new HashSet<uint>();
-                        _knownPidsByProcess[cacheKey] = knownPids;
-                    }
-                    _lastPidScanByProcess.TryGetValue(cacheKey, out var lastScan);
-                    bool shouldRescan = (DateTime.UtcNow - lastScan).TotalSeconds > 5 || knownPids.Count == 0;
+                    var sessionMgrIid = typeof(IAudioSessionManager2).GUID;
 
-                    for (int i = 0; i < count; i++)
+                    foreach (var (dev, _) in endpoints)
                     {
-                        sessionEnum.GetSession(i, out IAudioSessionControl? ctrl);
-                        if (ctrl is IAudioSessionControl2 ctrl2)
+                        IAudioSessionManager2? mgr = null;
+                        IAudioSessionEnumerator? sessionEnum = null;
+                        try
                         {
-                            ctrl2.GetProcessId(out uint pid);
-                            if (pid > 0)
+                            Guid iid = sessionMgrIid;
+                            int hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
+                            if (hr != 0 || iface == null) continue;
+
+                            mgr = (IAudioSessionManager2)iface;
+                            hr = mgr.GetSessionEnumerator(out sessionEnum);
+                            if (hr != 0 || sessionEnum == null) continue;
+
+                            if (sessionEnum.GetCount(out int count) != 0) continue;
+
+                            for (int i = 0; i < count; i++)
                             {
-                                bool isMatch = knownPids.Contains(pid);
-                                if (!isMatch && shouldRescan)
+                                IAudioSessionControl? ctrl = null;
+                                try
                                 {
-                                    try
+                                    if (sessionEnum.GetSession(i, out ctrl) != 0 || ctrl == null) continue;
+
+                                    if (ctrl.GetState(out int state) == 0 && state == 2)
                                     {
-                                        var proc = System.Diagnostics.Process.GetProcessById((int)pid);
-                                        foreach (var candidate in processNames)
+                                        continue; // Skip AudioSessionStateExpired (2)
+                                    }
+
+                                    if (ctrl is not IAudioSessionControl2 ctrl2) continue;
+
+                                    ctrl2.GetProcessId(out uint pid);
+                                    if (pid == 0 || ctrl2.IsSystemSoundsSession() == 0) continue;
+
+                                    string procName = ResolveProcessName(pid, pidNames);
+                                    ctrl2.GetSessionIdentifier(out string sessionIdent);
+                                    ctrl2.GetSessionInstanceIdentifier(out string instanceIdent);
+
+                                    if (MatchSessionCandidateIndex(procName, sessionIdent ?? "", instanceIdent ?? "", processNames) >= 0)
+                                    {
+                                        if (ctrl is ISimpleAudioVolume simpleVol)
                                         {
-                                            if (!string.IsNullOrWhiteSpace(candidate) &&
-                                                proc.ProcessName.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+                                            int setHr = simpleVol.SetMasterVolume(targetScalar, IntPtr.Zero);
+                                            if (volume > 0)
                                             {
-                                                knownPids.Add(pid);
-                                                isMatch = true;
-                                                break;
+                                                simpleVol.SetMute(false, IntPtr.Zero);
+                                            }
+                                            if (setHr == 0)
+                                            {
+                                                found = true;
                                             }
                                         }
                                     }
-                                    catch { }
                                 }
-
-                                if (isMatch)
+                                finally
                                 {
-                                    if (ctrl is ISimpleAudioVolume simpleVol)
-                                    {
-                                        simpleVol.SetMasterVolume(targetScalar, IntPtr.Zero);
-                                        if (volume > 0)
-                                        {
-                                            simpleVol.SetMute(false, IntPtr.Zero);
-                                        }
-                                        found = true;
-                                    }
+                                    SafeReleaseCom(ctrl);
                                 }
                             }
                         }
+                        finally
+                        {
+                            SafeReleaseCom(sessionEnum);
+                            SafeReleaseCom(mgr);
+                        }
                     }
 
-                    if (shouldRescan) _lastPidScanByProcess[cacheKey] = DateTime.UtcNow;
+                    if (!found)
+                    {
+                        Console.Error.WriteLine($"[SystemAudio] SetProcessVolume: no active/inactive session matched [{string.Join(", ", processNames)}]");
+                    }
                     return found;
                 }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"[SystemAudio] SetProcessVolume error: {ex.Message}");
                     return false;
+                }
+                finally
+                {
+                    foreach (var (dev, _) in endpoints)
+                    {
+                        SafeReleaseCom(dev);
+                    }
+                    SafeReleaseCom(enumerator);
                 }
             }
         }
@@ -906,56 +1131,114 @@ namespace smtc_bridge
             if (processNames == null || processNames.Length == 0) return -1;
             lock (_syncRoot)
             {
+                IMMDeviceEnumerator? enumerator = null;
+                var endpoints = new List<(IMMDevice Device, bool IsDefault)>();
                 try
                 {
-                    var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
+                    enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
                     if (enumerator == null) return -1;
 
-                    int hr = enumerator.GetDefaultAudioEndpoint(ERender, ERoleMultimedia, out IMMDevice? dev);
-                    if (hr != 0 || dev == null) return -1;
+                    endpoints = GetRenderEndpointsOrdered(enumerator);
+                    if (endpoints.Count == 0) return -1;
 
-                    var iid = typeof(IAudioSessionManager2).GUID;
-                    hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
-                    if (hr != 0 || iface == null) return -1;
+                    var pidNames = new Dictionary<uint, string>();
+                    var sessionMgrIid = typeof(IAudioSessionManager2).GUID;
 
-                    var mgr = (IAudioSessionManager2)iface;
-                    hr = mgr.GetSessionEnumerator(out IAudioSessionEnumerator? sessionEnum);
-                    if (hr != 0 || sessionEnum == null) return -1;
+                    int bestVolume = -1;
+                    int bestEndpointRank = int.MaxValue;
+                    int bestStateRank = int.MaxValue;
+                    int bestCandidateRank = int.MaxValue;
 
-                    sessionEnum.GetCount(out int count);
-                    for (int i = 0; i < count; i++)
+                    foreach (var (dev, isDefault) in endpoints)
                     {
-                        sessionEnum.GetSession(i, out IAudioSessionControl? ctrl);
-                        if (ctrl is IAudioSessionControl2 ctrl2)
+                        IAudioSessionManager2? mgr = null;
+                        IAudioSessionEnumerator? sessionEnum = null;
+                        try
                         {
-                            ctrl2.GetProcessId(out uint pid);
-                            if (pid > 0)
+                            Guid iid = sessionMgrIid;
+                            int hr = dev.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out object? iface);
+                            if (hr != 0 || iface == null) continue;
+
+                            mgr = (IAudioSessionManager2)iface;
+                            hr = mgr.GetSessionEnumerator(out sessionEnum);
+                            if (hr != 0 || sessionEnum == null) continue;
+
+                            if (sessionEnum.GetCount(out int count) != 0) continue;
+
+                            int endpointRank = isDefault ? 0 : 1;
+
+                            for (int i = 0; i < count; i++)
                             {
+                                IAudioSessionControl? ctrl = null;
                                 try
                                 {
-                                    var proc = System.Diagnostics.Process.GetProcessById((int)pid);
-                                    foreach (var candidate in processNames)
+                                    if (sessionEnum.GetSession(i, out ctrl) != 0 || ctrl == null) continue;
+
+                                    int state = 0;
+                                    if (ctrl.GetState(out state) == 0 && state == 2)
                                     {
-                                        if (!string.IsNullOrWhiteSpace(candidate) &&
-                                            proc.ProcessName.Contains(candidate, StringComparison.OrdinalIgnoreCase))
+                                        continue; // Skip AudioSessionStateExpired (2)
+                                    }
+
+                                    if (ctrl is not IAudioSessionControl2 ctrl2) continue;
+
+                                    ctrl2.GetProcessId(out uint pid);
+                                    if (pid == 0 || ctrl2.IsSystemSoundsSession() == 0) continue;
+
+                                    string procName = ResolveProcessName(pid, pidNames);
+                                    ctrl2.GetSessionIdentifier(out string sessionIdent);
+                                    ctrl2.GetSessionInstanceIdentifier(out string instanceIdent);
+
+                                    int candidateRank = MatchSessionCandidateIndex(procName, sessionIdent ?? "", instanceIdent ?? "", processNames);
+                                    if (candidateRank < 0) continue;
+
+                                    if (ctrl is ISimpleAudioVolume simpleVol &&
+                                        simpleVol.GetMasterVolume(out float level) == 0)
+                                    {
+                                        // Prefer Active (1) over Inactive (0), default endpoint over secondary, earlier candidate
+                                        int stateRank = state == 1 ? 0 : 1;
+                                        bool isBetter =
+                                            endpointRank < bestEndpointRank ||
+                                            (endpointRank == bestEndpointRank && stateRank < bestStateRank) ||
+                                            (endpointRank == bestEndpointRank && stateRank == bestStateRank && candidateRank < bestCandidateRank);
+
+                                        if (isBetter)
                                         {
-                                            if (ctrl is ISimpleAudioVolume simpleVol)
-                                            {
-                                                simpleVol.GetMasterVolume(out float level);
-                                                return (int)Math.Round(level * 100f);
-                                            }
+                                            simpleVol.GetMute(out bool isMuted);
+                                            bestVolume = isMuted ? 0 : Math.Clamp((int)Math.Round(level * 100f), 0, 100);
+                                            bestEndpointRank = endpointRank;
+                                            bestStateRank = stateRank;
+                                            bestCandidateRank = candidateRank;
                                         }
                                     }
                                 }
-                                catch { }
+                                finally
+                                {
+                                    SafeReleaseCom(ctrl);
+                                }
                             }
                         }
+                        finally
+                        {
+                            SafeReleaseCom(sessionEnum);
+                            SafeReleaseCom(mgr);
+                        }
                     }
+
+                    return bestVolume;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[SystemAudio] GetProcessVolume error: {ex.Message}");
                     return -1;
                 }
-                catch
+                finally
                 {
-                    return -1;
+                    foreach (var (dev, _) in endpoints)
+                    {
+                        SafeReleaseCom(dev);
+                    }
+                    SafeReleaseCom(enumerator);
                 }
             }
         }

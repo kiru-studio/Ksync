@@ -22,9 +22,9 @@ import MarqueeText from './MarqueeText';
 import MediaService from '../services/SpotifyService';
 import CircularAudioVisualizer from './CircularAudioVisualizer';
 import { useSettings } from '../context/SettingsContext';
-import { getPlatformMeta } from '../utils/platforms';
+import { getPlatformMeta, DEFAULT_ALBUM_ART } from '../utils/platforms';
 
-const FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&auto=format&fit=crop&q=80';
+const FALLBACK_ARTWORK = DEFAULT_ALBUM_ART;
 
 const WAVE_BARS = [
   30, 42, 60, 80, 50, 38, 70, 95, 82, 58, 44, 76, 92, 100, 72, 48, 64, 88, 96,
@@ -86,6 +86,7 @@ const NowPlaying = ({
   const spotifyTrackRef = useRef(null);
   const throttleTimerRef = useRef(null);
   const pendingVolRef = useRef(null);
+  const activeDragCleanupRef = useRef(null);
 
   // Sync external volume prop only when not actively interacting
   useEffect(() => {
@@ -94,10 +95,11 @@ const NowPlaying = ({
     }
   }, [volume]);
 
-  // Clean up timer on unmount
+  // Clean up timer & drag listeners on unmount
   useEffect(() => {
     return () => {
       if (throttleTimerRef.current) clearTimeout(throttleTimerRef.current);
+      if (activeDragCleanupRef.current) activeDragCleanupRef.current();
     };
   }, []);
 
@@ -141,6 +143,7 @@ const NowPlaying = ({
     const calcVol = (clientX) => {
       if (!spotifyTrackRef.current) return localVolume;
       const rect = spotifyTrackRef.current.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return localVolume;
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
       return Math.round((clickX / rect.width) * 100);
     };
@@ -150,6 +153,13 @@ const NowPlaying = ({
 
     const onPointerMove = (me) => {
       dispatchVolume(calcVol(me.clientX), false);
+    };
+
+    const cleanupDrag = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      activeDragCleanupRef.current = null;
     };
 
     const onPointerUp = (ue) => {
@@ -162,12 +172,14 @@ const NowPlaying = ({
           document.activeElement.blur();
         }
       }
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
+      cleanupDrag();
     };
 
+    if (activeDragCleanupRef.current) activeDragCleanupRef.current();
+    activeDragCleanupRef.current = cleanupDrag;
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
   };
 
   const handleSpotifyEnter = () => {
@@ -189,16 +201,21 @@ const NowPlaying = ({
     e.preventDefault();
     e.stopPropagation();
     const delta = e.deltaY < 0 ? 4 : -4;
-    dispatchVolume((localVolume || 50) + delta, true);
+    const base = typeof localVolume === 'number' ? localVolume : 50;
+    dispatchVolume(base + delta, true);
   };
 
   const handleVolumeKeyDown = (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
       e.preventDefault();
-      dispatchVolume(Math.min(100, (localVolume || 50) + 5), true);
+      e.stopPropagation();
+      const base = typeof localVolume === 'number' ? localVolume : 50;
+      dispatchVolume(Math.min(100, base + 5), true);
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
       e.preventDefault();
-      dispatchVolume(Math.max(0, (localVolume || 50) - 5), true);
+      e.stopPropagation();
+      const base = typeof localVolume === 'number' ? localVolume : 50;
+      dispatchVolume(Math.max(0, base - 5), true);
     }
   };
 
@@ -418,6 +435,7 @@ const NowPlaying = ({
   const handleProgressClick = (e) => {
     if (track?.canSeek === false || !duration) return;
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
     const clickX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
     const percentage = clickX / rect.width;
     const newProgress = percentage * duration;
@@ -427,6 +445,7 @@ const NowPlaying = ({
   const handleSeekMouseMove = (e) => {
     if (!duration) return;
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
     const clickX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
     const pct = (clickX / rect.width) * 100;
     setHoverPercent(pct);
@@ -446,6 +465,7 @@ const NowPlaying = ({
     const calcSeek = (clientX) => {
       if (!seekTrackRef.current) return progress;
       const rect = seekTrackRef.current.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return progress;
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
       const pct = (clickX / rect.width) * 100;
       setHoverPercent(pct);
@@ -462,9 +482,11 @@ const NowPlaying = ({
       setIsSeekDragging(false);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
     };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
   };
 
   const progressPercent = duration > 0 ? Math.max(0, Math.min(100, (progress / duration) * 100)) : 0;
@@ -501,6 +523,12 @@ const NowPlaying = ({
       <div
         className={`art-wrapper ${isCircleArt ? 'circle-rotating-art' : ''} ${isPlaying ? 'is-playing' : 'is-paused'}`}
         onClick={toggleCircleArt}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            toggleCircleArt();
+          }
+        }}
         role="button"
         tabIndex={0}
         aria-label={isCircleArt ? "Switch to standard album art" : "Switch to rotating circular vinyl art"}
@@ -541,7 +569,7 @@ const NowPlaying = ({
             alt="Album Art"
             className={`art-img art-img-current ${isCrossfading ? 'art-crossfade-in' : ''}`}
             onError={(e) => {
-              e.target.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect fill="%23282828" width="64" height="64" rx="8"/><circle cx="32" cy="32" r="16" fill="%231db954" opacity="0.4"/></svg>';
+              e.target.src = FALLBACK_ARTWORK;
             }}
           />
         </div>

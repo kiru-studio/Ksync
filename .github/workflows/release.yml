@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if (Test-Path "RELEASE_NOTES.md") {
-            gh release edit ${{ github.ref_name }} --draft=false --latest --notes-file RELEASE_NOTES.md --title "${{ github.ref_name }} — Multi-Platform Support, Zero-Auth Engine & CoreAudio Routing"
+            gh release edit ${{ github.ref_name }} --draft=false --latest --notes-file RELEASE_NOTES.md --title "${{ github.ref_name }} — Per-App Volume, Peek Theme Sync & Stability Fixes"
           } else {
             gh release edit ${{ github.ref_name }} --draft=false --latest
           }

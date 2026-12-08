@@ -2,6 +2,7 @@ const { app, BrowserWindow, screen, ipcMain, Tray, nativeImage, Menu, globalShor
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 
 if (!app) {
   console.log('[ksync] Please launch with electron: npm start or start-ksync.bat');
@@ -41,6 +42,7 @@ app.commandLine.appendSwitch('ignore-gpu-blocklist');
 const settingsStore = require(path.join(__dirname, 'src', 'utils', 'settingsStore.js'));
 const favoritesStore = require(path.join(__dirname, 'src', 'utils', 'favoritesStore.js'));
 const CatalogService = require(path.join(__dirname, 'src', 'services', 'CatalogService.js'));
+const PlaybackBridgeService = require(path.join(__dirname, 'src', 'services', 'PlaybackBridgeService.js'));
 const config = require(path.join(__dirname, 'config.js'));
 const updateService = require(path.join(__dirname, 'src', 'services', 'UpdateService.js'));
 const DiscordRPCService = require(path.join(__dirname, 'src', 'services', 'DiscordRPCService.js'));
@@ -123,23 +125,30 @@ function getActiveDisplaysForDock() {
 
 let isCompactMode = false;
 
+function getCompactDockBounds(display) {
+  const d = display || getTargetDisplay();
+  const b = d.bounds || { x: 0, y: 0, width: 1920, height: 1080 };
+  const compactW = 340;
+  const compactH = 62;
+  const compactX = Math.round(b.x + (b.width - compactW) / 2);
+  const compactY = Math.round(b.y + 14);
+  return { x: compactX, y: compactY, width: compactW, height: compactH, mode: 'top' };
+}
+
 function toggleCompactMode() {
   isCompactMode = !isCompactMode;
   for (const [dispId, win] of dockWindowsMap.entries()) {
     if (win && !win.isDestroyed()) {
       const disp = screen.getAllDisplays().find((d) => String(d.id) === dispId) || screen.getPrimaryDisplay();
-      const b = disp.bounds;
       if (isCompactMode) {
-        const compactW = 340;
-        const compactH = 62;
-        const compactX = Math.round(b.x + (b.width - compactW) / 2);
-        const compactY = Math.round(b.y + 14);
-
-        win.setBounds({ x: compactX, y: compactY, width: compactW, height: compactH }, true);
+        const cb = getCompactDockBounds(disp);
+        win.setBounds({ x: cb.x, y: cb.y, width: cb.width, height: cb.height }, true);
+        win.webContents.send('dock-dimensions', { width: cb.width, height: cb.height, mode: cb.mode });
         win.webContents.send('compact-mode-changed', { isCompact: true });
       } else {
         const normalBounds = getDockBounds(disp);
         win.setBounds(normalBounds, true);
+        win.webContents.send('dock-dimensions', { width: normalBounds.width, height: normalBounds.height, mode: normalBounds.mode });
         win.webContents.send('compact-mode-changed', { isCompact: false });
       }
     }
@@ -180,14 +189,34 @@ let lastBroadcastedPlayerState = null;
 let lastBroadcastedVolume = null;
 let lastExtractedAccent = null;
 
+function sendToWindow(win, channel, ...args) {
+  if (win && !win.isDestroyed() && win.webContents) {
+    try {
+      win.webContents.send(channel, ...args);
+    } catch (_) {}
+  }
+}
+
+function attachExternalLinkHandler(webContents) {
+  if (!webContents) return;
+  webContents.setWindowOpenHandler(({ url }) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+      shell.openExternal(url).catch(() => {});
+    }
+    return { action: 'deny' };
+  });
+}
+
 function broadcastToDocks(channel, ...args) {
   for (const win of dockWindowsMap.values()) {
-    if (win && !win.isDestroyed() && win.webContents) {
-      try {
-        win.webContents.send(channel, ...args);
-      } catch (_) {}
-    }
+    sendToWindow(win, channel, ...args);
   }
+}
+
+function broadcastToThemeWindows(channel, ...args) {
+  broadcastToDocks(channel, ...args);
+  sendToWindow(settingsWindow, channel, ...args);
+  sendToWindow(peekWindow, channel, ...args);
 }
 
 function updateMainWindowRef() {
@@ -221,8 +250,34 @@ let isVisible = false;
 let isDeepSleep = false;
 let lastActivePlaybackTime = Date.now();
 let lastMousePollTime = 0;
+let deepSleepPauseTimer = null;
+const DEEP_SLEEP_IDLE_MS = 3 * 60 * 1000;
+
+function clearDeepSleepPauseTimer() {
+  if (deepSleepPauseTimer) {
+    clearTimeout(deepSleepPauseTimer);
+    deepSleepPauseTimer = null;
+  }
+}
+
+function scheduleDeepSleepCheck() {
+  clearDeepSleepPauseTimer();
+  if (isDeepSleep) return;
+  const elapsed = Date.now() - lastActivePlaybackTime;
+  const remaining = Math.max(1000, DEEP_SLEEP_IDLE_MS - elapsed);
+  deepSleepPauseTimer = setTimeout(() => {
+    deepSleepPauseTimer = null;
+    const currentlyPlaying = lastBroadcastedPlayerState?.isPlaying !== undefined
+      ? !!lastBroadcastedPlayerState.isPlaying
+      : (lastBroadcastedPlayerState?.status === 'Playing');
+    if (!currentlyPlaying && !isDeepSleep && (Date.now() - lastActivePlaybackTime >= DEEP_SLEEP_IDLE_MS)) {
+      enterDeepSleep();
+    }
+  }, remaining);
+}
 
 function enterDeepSleep() {
+  clearDeepSleepPauseTimer();
   if (isDeepSleep) return;
   isDeepSleep = true;
   console.log('[Main] Zero-Wake Idle Deep Sleep activated (0% CPU target)');
@@ -235,21 +290,46 @@ function wakeFromDeepSleep() {
   lastActivePlaybackTime = Date.now();
   console.log('[Main] Waking from Deep Sleep mode');
   broadcastToDocks('deep-sleep-mode', { isSleeping: false });
+  const currentlyPlaying = lastBroadcastedPlayerState?.isPlaying !== undefined
+    ? !!lastBroadcastedPlayerState.isPlaying
+    : (lastBroadcastedPlayerState?.status === 'Playing');
+  if (!currentlyPlaying) {
+    scheduleDeepSleepCheck();
+  }
 }
 
 function updatePlaybackDeepSleep(isPlaying) {
   if (isPlaying) {
     lastActivePlaybackTime = Date.now();
+    clearDeepSleepPauseTimer();
     if (isDeepSleep) wakeFromDeepSleep();
   } else {
-    if (!isDeepSleep && Date.now() - lastActivePlaybackTime >= 3 * 60 * 1000) {
+    if (!isDeepSleep && Date.now() - lastActivePlaybackTime >= DEEP_SLEEP_IDLE_MS) {
       enterDeepSleep();
+    } else if (!isDeepSleep && !deepSleepPauseTimer) {
+      scheduleDeepSleepCheck();
     }
   }
 }
 let hideTimeout = null;
 let showGraceUntil = Date.now() + 6000;
 let initialLaunchPending = true;
+let startupGraceTimer = null;
+
+function getAutoHideDelayMs(settings) {
+  const raw = String(settings?.behavior?.autoHideDelay || '300ms').trim().toLowerCase();
+  if (raw === 'instant' || raw === '0' || raw === '0ms') return 0;
+  if (raw.endsWith('ms')) {
+    const n = parseFloat(raw.slice(0, -2));
+    return Number.isFinite(n) && n >= 0 ? Math.min(10000, Math.round(n)) : 300;
+  }
+  if (raw.endsWith('s')) {
+    const n = parseFloat(raw.slice(0, -1));
+    return Number.isFinite(n) && n >= 0 ? Math.min(10000, Math.round(n * 1000)) : 300;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(10000, Math.round(n)) : 300;
+}
 
 let smtcProcess = null;
 const platformTrackHistory = new Map(); // platformId -> recent track array (max 25)
@@ -297,6 +377,7 @@ let cachedSpotifyVolume = typeof initialSettings.audio?.lastSpotifyVolume === 'n
 let cachedAudioDevices = [];
 let hasReceivedRealSystemVolume = false;
 let pendingSystemVolumeResolvers = [];
+let pendingAppVolumeResolvers = [];
 let pendingAudioDevicesResolvers = [];
 let lastSetSpotifyVolumeTime = 0;
 let lastSetSystemVolumeTime = 0;
@@ -342,8 +423,9 @@ function startSmtcSidecar() {
   }
 
   let smtcBuffer = '';
+  const smtcDecoder = new StringDecoder('utf8');
   smtcProcess.stdout.on('data', (data) => {
-    smtcBuffer += data.toString();
+    smtcBuffer += smtcDecoder.write(data);
     const lines = smtcBuffer.split('\n');
     smtcBuffer = lines.pop(); // Keep the last partial line in the buffer
     for (const line of lines) {
@@ -352,8 +434,8 @@ function startSmtcSidecar() {
         const state = JSON.parse(line);
         if (state.type === 'systemVolume') {
           if (Date.now() - lastSetSystemVolumeTime < 2500) {
-            // Suppress echo bounce during active user adjustments
-            return;
+            // Suppress echo bounce during active user adjustments without dropping subsequent chunk lines
+            continue;
           }
           if (typeof state.volume === 'number') cachedSystemVolume = state.volume;
           if (typeof state.isMuted === 'boolean') cachedSystemMute = state.isMuted;
@@ -375,10 +457,19 @@ function startSmtcSidecar() {
               }
             });
           } catch (_) {}
-        } else if ((state.type === 'spotifyVolume' || state.type === 'appVolume') && typeof state.volume === 'number' && state.volume >= 0) {
+        } else if (state.type === 'spotifyVolume' || state.type === 'appVolume') {
+          const validVol = typeof state.volume === 'number' && state.volume >= 0;
+          if (pendingAppVolumeResolvers.length > 0) {
+            const resolvedVol = validVol ? state.volume : (cachedSpotifyVolume ?? 50);
+            while (pendingAppVolumeResolvers.length > 0) {
+              const resolve = pendingAppVolumeResolvers.shift();
+              resolve({ volume: resolvedVol, unavailable: !validVol });
+            }
+          }
+          if (!validVol) continue;
           if (Date.now() - lastSetSpotifyVolumeTime < 2500) {
-            // Suppress echo bounce during active user adjustments
-            return;
+            // Suppress echo bounce during active user adjustments without dropping subsequent chunk lines
+            continue;
           }
           cachedSpotifyVolume = state.volume;
           const appVolPayload = {
@@ -402,36 +493,47 @@ function startSmtcSidecar() {
             resolve(cachedAudioDevices);
           }
           broadcastToDocks('audio-devices-changed', cachedAudioDevices);
-          if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents) {
-            try {
-              settingsWindow.webContents.send('audio-devices-changed', cachedAudioDevices);
-            } catch (_) {}
-          }
+          sendToWindow(settingsWindow, 'audio-devices-changed', cachedAudioDevices);
         } else if (state.type === 'appVolumeResult') {
-          // Acknowledgment event from smtc-bridge; do not overwrite lastBroadcastedPlayerState
-        } else if (state.type === 'nowPlaying' || state.type === 'noSession' || state.title !== undefined) {
-          lastBroadcastedPlayerState = state;
-          recordPlatformTrack(state);
-          broadcastToDocks('smtc-player-state', state);
-          if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents) {
-            try {
-              settingsWindow.webContents.send('smtc-player-state', state);
-            } catch (_) {}
+          if (state.success === false) {
+            console.warn('[SMTC] setAppVolume failed to match an active audio session for platform:', state.platform);
           }
-          const isPlaying = state.isPlaying !== undefined ? !!state.isPlaying : (state.status === 'Playing');
+        } else if (state.type === 'nowPlaying' || state.type === 'noSession' || state.title !== undefined) {
+          const enrichedState = PlaybackBridgeService.enrichSmtcState(state);
+          lastBroadcastedPlayerState = enrichedState;
+          recordPlatformTrack(enrichedState);
+          broadcastToDocks('smtc-player-state', enrichedState);
+          sendToWindow(settingsWindow, 'smtc-player-state', enrichedState);
+
+          // If an active or revealing track peek lacks artwork and SMTC now delivered artBase64 for the same track, patch in-place
+          if (
+            enrichedState.type === 'nowPlaying' &&
+            enrichedState.artBase64 &&
+            lastTrackPeekData &&
+            !lastTrackPeekData.albumArt &&
+            peekWindow &&
+            !peekWindow.isDestroyed() &&
+            (peekWindow.isVisible() || pendingPeekReveal) &&
+            normalizeTrackKey(enrichedState.title, enrichedState.artist) === normalizeTrackKey(lastTrackPeekData.title, lastTrackPeekData.artist)
+          ) {
+            lastTrackPeekData = { ...lastTrackPeekData, albumArt: enrichedState.artBase64 };
+            sendToWindow(peekWindow, 'track-peek-data', { ...lastTrackPeekData, isArtPatch: true });
+          }
+
+          const isPlaying = enrichedState.isPlaying !== undefined ? !!enrichedState.isPlaying : (enrichedState.status === 'Playing');
           updatePlaybackDeepSleep(isPlaying);
-          if (state.title && discordRPC) {
+          if (enrichedState.title && discordRPC) {
             discordRPC.updateTrackActivity({
-              title: state.title,
-              artist: state.artist,
-              album: state.album,
-              albumArt: state.artBase64 || state.thumbnail,
-              durationMs: state.durationMs,
-              positionMs: state.positionMs,
+              title: enrichedState.title,
+              artist: enrichedState.artist,
+              album: enrichedState.album,
+              albumArt: enrichedState.artBase64 || enrichedState.thumbnail,
+              durationMs: enrichedState.durationMs,
+              positionMs: enrichedState.positionMs,
               isPlaying: isPlaying,
-              trackId: state.trackId,
-              platform: state.platform,
-              appName: state.appName,
+              trackId: enrichedState.trackId,
+              platform: enrichedState.platform,
+              appName: enrichedState.appName,
             });
           }
         }
@@ -500,7 +602,7 @@ function sendSmtcCommand(cmdObj) {
 
 
 function createDockWindowForDisplay(display) {
-  const b = getDockBounds(display);
+  const b = isCompactMode ? getCompactDockBounds(display) : getDockBounds(display);
   const dispId = String(display.id);
 
   console.log(`[Dock Window Create] Display ${dispId} (${b.width}x${b.height} at ${b.x},${b.y})`);
@@ -554,10 +656,12 @@ function createDockWindowForDisplay(display) {
     }
   } : undefined;
 
+  attachExternalLinkHandler(win.webContents);
   win.loadFile(path.join(__dirname, 'dist', 'index.html'), loadOptions);
 
   win.webContents.once('did-finish-load', () => {
     win.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
+    win.webContents.send('compact-mode-changed', { isCompact: isCompactMode });
     win.webContents.send('dock-visible', isVisible);
     win.webContents.send('lyrics-color-changed', lyricsColor);
     if (lastBroadcastedPlayerState) {
@@ -583,6 +687,7 @@ function createDockWindowForDisplay(display) {
     if (lastExtractedAccent) {
       win.webContents.send('extracted-accent-sync', lastExtractedAccent);
     }
+    win.webContents.send('bridge-status-changed', PlaybackBridgeService.getStatus());
     if (isSettingsOpen()) {
       win.webContents.send('settings-window-state', { isOpen: true });
     }
@@ -602,7 +707,11 @@ function createDockWindowForDisplay(display) {
 
   win.on('restore', () => {
     if (!win.isDestroyed()) {
-      const curB = getDockBounds(display);
+      const settings = settingsStore.loadSettings();
+      const targetDisp = settings.position?.targetDisplay === 'cursor'
+        ? (screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) || display)
+        : display;
+      const curB = isCompactMode ? getCompactDockBounds(targetDisp) : getDockBounds(targetDisp);
       win.setBounds({ x: curB.x, y: curB.y, width: curB.width, height: curB.height }, false);
       win.setAlwaysOnTop(true, 'screen-saver');
     }
@@ -658,10 +767,11 @@ function syncDockWindows() {
 
     if (!winToKeep || winToKeep.isDestroyed()) {
       winToKeep = createDockWindowForDisplay(activeDisp);
-    } else {
-      winToKeep.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
-      if (winToKeep.webContents) {
-        winToKeep.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
+    } else if (!isCompactMode) {
+      const cur = winToKeep.getBounds();
+      if (cur.x !== b.x || cur.y !== b.y || cur.width !== b.width || cur.height !== b.height) {
+        winToKeep.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
+        sendToWindow(winToKeep, 'dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
       }
       if (isVisible) {
         winToKeep.setOpacity(1);
@@ -699,16 +809,22 @@ function syncDockWindows() {
     if (!win || win.isDestroyed()) {
       win = createDockWindowForDisplay(disp);
       dockWindowsMap.set(dispId, win);
-    } else {
-      win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
-      if (win.webContents) {
-        win.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
+    } else if (!isCompactMode) {
+      const cur = win.getBounds();
+      if (cur.x !== b.x || cur.y !== b.y || cur.width !== b.width || cur.height !== b.height) {
+        win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
+        sendToWindow(win, 'dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
       }
     }
   }
 
   updateMainWindowRef();
 }
+
+let mousePollInterval = null;
+let screenListenersRegistered = false;
+let ipcHandlersRegistered = false;
+let updateServiceInitialized = false;
 
 function createWindow() {
   const primary = screen.getPrimaryDisplay();
@@ -727,15 +843,27 @@ function createWindow() {
   try {
     isVisible = true;
     syncDockWindows();
+    if (!startupGraceTimer) {
+      startupGraceTimer = setTimeout(() => {
+        startupGraceTimer = null;
+        initialLaunchPending = false;
+      }, 6500);
+    }
+    if (!deepSleepPauseTimer && !isDeepSleep) {
+      scheduleDeepSleepCheck();
+    }
 
-    // Initialize OTA Auto-Updater
-    try {
-      updateService.init(
-        () => [...Array.from(dockWindowsMap.values()), settingsWindow].filter(Boolean),
-        () => updateTrayMenu()
-      );
-    } catch (updaterErr) {
-      console.warn('[Main] AutoUpdater init warning:', updaterErr.message);
+    // Initialize OTA Auto-Updater (once)
+    if (!updateServiceInitialized) {
+      updateServiceInitialized = true;
+      try {
+        updateService.init(
+          () => [...Array.from(dockWindowsMap.values()), settingsWindow].filter(Boolean),
+          () => updateTrayMenu()
+        );
+      } catch (updaterErr) {
+        console.warn('[Main] AutoUpdater init warning:', updaterErr.message);
+      }
     }
 
     // Auto-hide functionality: fast 25ms polling loop across all active displays
@@ -743,7 +871,8 @@ function createWindow() {
     let mouseX = 0;
     let lastCursorDisplayId = null;
     let triggerZoneEnterTime = 0;
-    setInterval(() => {
+    if (mousePollInterval) clearInterval(mousePollInterval);
+    mousePollInterval = setInterval(() => {
       try {
         const settings = settingsStore.loadSettings();
         const mousePosition = screen.getCursorScreenPoint();
@@ -933,7 +1062,9 @@ function createWindow() {
               if (initialLaunchPending) return;
               if (Date.now() < showGraceUntil) return;
               if (isVisible) {
-                performHide();
+                const delayMs = getAutoHideDelayMs(settings);
+                if (delayMs <= 0) performHide();
+                else scheduleHide(delayMs);
               }
             }
           }
@@ -942,26 +1073,32 @@ function createWindow() {
     }, 25);
 
     // Dynamic screen display event listeners for hot-plugging & scaling
-    screen.on('display-added', (event, newDisplay) => {
-      console.log('[Screen] Display connected:', newDisplay.id);
-      syncDockWindows();
-      if (isVisible) showDock();
-      updateTrayMenu();
-    });
+    if (!screenListenersRegistered) {
+      screenListenersRegistered = true;
+      screen.on('display-added', (event, newDisplay) => {
+        console.log('[Screen] Display connected:', newDisplay.id);
+        syncDockWindows();
+        if (isVisible) showDock();
+        updateTrayMenu();
+      });
 
-    screen.on('display-removed', (event, oldDisplay) => {
-      console.log('[Screen] Display disconnected:', oldDisplay.id);
-      syncDockWindows();
-      if (isVisible) showDock();
-      updateTrayMenu();
-    });
+      screen.on('display-removed', (event, oldDisplay) => {
+        console.log('[Screen] Display disconnected:', oldDisplay.id);
+        syncDockWindows();
+        if (isVisible) showDock();
+        updateTrayMenu();
+      });
 
-    screen.on('display-metrics-changed', (event, display, changedMetrics) => {
-      console.log('[Screen] Display metrics changed:', display.id, changedMetrics);
-      syncDockWindows();
-      if (isVisible) showDock();
-      updateTrayMenu();
-    });
+      screen.on('display-metrics-changed', (event, display, changedMetrics) => {
+        console.log('[Screen] Display metrics changed:', display.id, changedMetrics);
+        syncDockWindows();
+        if (isVisible) showDock();
+        updateTrayMenu();
+      });
+    }
+
+    if (!ipcHandlersRegistered) {
+      ipcHandlersRegistered = true;
 
     // Handle mouse enter/leave events from renderer
     ipcMain.on('mouse-enter', () => {
@@ -972,7 +1109,9 @@ function createWindow() {
 
     ipcMain.on('mouse-leave', () => {
       if (isVisible) {
-        performHide();
+        const delayMs = getAutoHideDelayMs(settingsStore.loadSettings());
+        if (delayMs <= 0) performHide();
+        else scheduleHide(delayMs);
       }
     });
 
@@ -984,20 +1123,14 @@ function createWindow() {
     ipcMain.handle('show-dock', () => showDock());
     ipcMain.handle('hide-dock', (_, force) => hideDock(force));
 
-  // Zero-Auth Public Catalog Queue (merges Session History with Deezer/iTunes related tracks)
+  // Live Bridge Queue -> Session History -> Public Catalog fallback
   async function handleGetMediaQueue(_, currentTrack) {
     try {
       const activeTrack = currentTrack || lastBroadcastedPlayerState;
       const activePlatform = (activeTrack?.platform || lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
       const historyList = (platformTrackHistory.get(activePlatform) || []).map(({ normKey, ...rest }) => rest);
-
-      let related = { items: [], source: 'Queue' };
-      const title = activeTrack?.title || activeTrack?.name || '';
-      const artist = activeTrack?.artist || '';
-      const album = activeTrack?.album || '';
-      if (title) {
-        related = await CatalogService.getRelatedQueue(title, artist, album);
-      }
+      const bridgeStatus = PlaybackBridgeService.getStatus();
+      const appLabel = activeTrack?.appName || activePlatform;
 
       const recentHistory = historyList.slice(0, 10);
       const chronologicalHistory = recentHistory.length > 0
@@ -1008,11 +1141,56 @@ function createWindow() {
           }))
         : [];
 
+      const liveQueue = await PlaybackBridgeService.getLiveQueue(activePlatform, activeTrack);
+      const isLiveQueue = Boolean(liveQueue && Array.isArray(liveQueue.items) && liveQueue.items.length > 0);
+
       const seen = new Set();
       const merged = [];
+      const keyOf = (item) => `${(item?.title || '').toLowerCase().trim()}:::${(item?.artist || '').toLowerCase().trim()}`;
+
+      if (isLiveQueue) {
+        const liveKeys = new Set(liveQueue.items.map(keyOf));
+        const liveHasCurrent = liveQueue.items.some((it) => it.isCurrent);
+        for (const item of chronologicalHistory) {
+          const key = keyOf(item);
+          if (key && !liveKeys.has(key) && !seen.has(key)) {
+            seen.add(key);
+            merged.push(liveHasCurrent ? { ...item, isCurrent: false } : item);
+          }
+        }
+        for (const item of liveQueue.items) {
+          const key = keyOf(item);
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            merged.push({
+              ...item,
+              isLiveQueue: true,
+              isBridgeQueue: true,
+            });
+          }
+        }
+        return {
+          items: merged.slice(0, 40),
+          source: liveQueue.source || `Up Next · ${appLabel}`,
+          platform: liveQueue.platform || activePlatform,
+          appName: liveQueue.appName || appLabel,
+          isLiveQueue: true,
+          isBridgeQueue: true,
+          bridgeConnected: bridgeStatus.connected,
+          bridgeStatus,
+        };
+      }
+
+      let related = { items: [], source: 'Queue' };
+      const title = activeTrack?.title || activeTrack?.name || '';
+      const artist = activeTrack?.artist || '';
+      const album = activeTrack?.album || '';
+      if (title) {
+        related = await CatalogService.getRelatedQueue(title, artist, album);
+      }
 
       for (const item of chronologicalHistory) {
-        const key = `${(item.title || '').toLowerCase().trim()}:::${(item.artist || '').toLowerCase().trim()}`;
+        const key = keyOf(item);
         if (key && !seen.has(key)) {
           seen.add(key);
           merged.push(item);
@@ -1020,7 +1198,7 @@ function createWindow() {
       }
 
       for (const item of (related?.items || [])) {
-        const key = `${(item.title || '').toLowerCase().trim()}:::${(item.artist || '').toLowerCase().trim()}`;
+        const key = keyOf(item);
         if (key && !seen.has(key)) {
           seen.add(key);
           merged.push({
@@ -1030,7 +1208,6 @@ function createWindow() {
         }
       }
 
-      const appLabel = activeTrack?.appName || activePlatform;
       const source = (related?.items?.length > 0 && related.source && related.source !== 'Queue')
         ? related.source
         : (chronologicalHistory.length > 0 ? `Session History · ${appLabel}` : 'Queue');
@@ -1040,15 +1217,88 @@ function createWindow() {
         source,
         platform: activePlatform,
         appName: appLabel,
+        isLiveQueue: false,
+        isBridgeQueue: false,
+        bridgeConnected: bridgeStatus.connected,
+        bridgeStatus,
       };
     } catch (err) {
       console.error('[main] media-get-queue fatal:', err.message);
-      return { items: [], source: 'Queue' };
+      return {
+        items: [],
+        source: 'Queue',
+        isLiveQueue: false,
+        isBridgeQueue: false,
+        bridgeConnected: false,
+        bridgeStatus: PlaybackBridgeService.getStatus(),
+      };
     }
   }
 
   ipcMain.handle('media-get-queue', handleGetMediaQueue);
   ipcMain.handle('spotify-get-queue', handleGetMediaQueue);
+
+  async function executeSmtcSteps(cmd, count) {
+    const steps = Math.min(Math.max(1, count || 1), 30);
+    for (let i = 0; i < steps; i++) {
+      sendSmtcCommand({ cmd });
+      if (i < steps - 1) {
+        await new Promise((r) => setTimeout(r, 280));
+      }
+    }
+    return { ok: true };
+  }
+
+  ipcMain.handle('media-play-track', async (_, payload = {}) => {
+    const { uri, queueOffset, track, contextUri } = payload || {};
+    const activePlatform = (track?.platform || lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
+
+    // 1. Restart currently playing track silently in-app via SMTC seek + play
+    if (track?.isCurrent || (queueOffset === 0 && !track?.isBridgeQueue)) {
+      sendSmtcCommand({ cmd: 'seek', positionMs: 0 });
+      sendSmtcCommand({ cmd: 'play' });
+      return { ok: true, method: 'smtc-restart', platform: activePlatform, needsBridge: false };
+    }
+
+    // 2. Step back/forward inside SMTC session history without opening any browser/app
+    if (track?.isHistory && !track?.isBridgeQueue && Number.isFinite(queueOffset) && queueOffset !== 0) {
+      if (queueOffset < 0) {
+        await executeSmtcSteps('previous', Math.abs(queueOffset));
+        return { ok: true, method: 'smtc-skip-prev', platform: activePlatform, needsBridge: false };
+      }
+      await executeSmtcSteps('next', queueOffset);
+      return { ok: true, method: 'smtc-skip-next', platform: activePlatform, needsBridge: false };
+    }
+
+    // 3. Route through Zero-Tab Local Playback Bridge (Pear Desktop / Extension / Search fallback)
+    return PlaybackBridgeService.playTrack({
+      track,
+      queueOffset,
+      contextUri,
+      uri,
+      activeState: lastBroadcastedPlayerState,
+    });
+  });
+
+  ipcMain.handle('get-bridge-status', () => PlaybackBridgeService.getStatus());
+
+  ipcMain.handle('open-bridge-extension-folder', async () => {
+    const extPath = PlaybackBridgeService.getExtensionFolderPath(app);
+    try {
+      const errMsg = await shell.openPath(extPath);
+      if (!errMsg) {
+        return { ok: true, path: extPath };
+      }
+      const manifestPath = path.join(extPath, 'manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        shell.showItemInFolder(manifestPath);
+        return { ok: true, path: extPath };
+      }
+      return { ok: false, path: extPath, error: errMsg };
+    } catch (err) {
+      return { ok: false, path: extPath, error: err.message };
+    }
+  });
 
   function cleanLyricsString(str) {
     if (!str) return '';
@@ -1063,7 +1313,9 @@ function createWindow() {
     if (!str) return '';
     return cleanLyricsString(str)
       .toLowerCase()
-      .replace(/[^a-z0-9]/gi, '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\p{L}\p{N}]/gu, '')
       .trim();
   }
 
@@ -1111,17 +1363,26 @@ function createWindow() {
   function parseLrcText(lrcText) {
     if (!lrcText) return [];
     const lines = [];
-    const timeTag = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]\s*(.*)/;
+    const tagRe = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
     const parts = lrcText.split(/\r?\n/);
     for (const line of parts) {
-      const match = line.match(timeTag);
-      if (!match) continue;
-      const min = parseInt(match[1], 10);
-      const sec = parseInt(match[2], 10);
-      const ms = match[3] ? parseInt(match[3].padEnd(3, '0').slice(0, 3), 10) : 0;
-      const startTime = min * 60 + sec + ms / 1000;
-      const text = (match[4] || '').trim();
-      if (text) lines.push({ text, startTime });
+      tagRe.lastIndex = 0;
+      const timestamps = [];
+      let m;
+      let lastEnd = 0;
+      while ((m = tagRe.exec(line)) !== null) {
+        const min = parseInt(m[1], 10);
+        const sec = parseInt(m[2], 10);
+        const ms = m[3] ? parseInt(m[3].padEnd(3, '0').slice(0, 3), 10) : 0;
+        timestamps.push(min * 60 + sec + ms / 1000);
+        lastEnd = tagRe.lastIndex;
+      }
+      if (timestamps.length === 0) continue;
+      const text = line.slice(lastEnd).replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '').trim();
+      if (!text) continue;
+      for (const startTime of timestamps) {
+        lines.push({ text, startTime });
+      }
     }
     lines.sort((a, b) => a.startTime - b.startTime);
     return lines;
@@ -1132,16 +1393,18 @@ function createWindow() {
     const candTitle = item.trackName || item.name || '';
     const candArtist = item.artistName || '';
     const candDuration = item.duration || 0;
+    const hasTargetArtist = Boolean(normalizeLyricsStr(artist));
 
-    // Gate 1: Title Verification (must be >= 0.78 similarity)
+    // Gate 1: Title Verification (stricter when target artist metadata is empty)
     const titleScore = matchLyricsTitle(title, candTitle);
-    if (titleScore < 0.78) {
+    const minTitleScore = hasTargetArtist ? 0.78 : 0.86;
+    if (titleScore < minTitleScore) {
       return { valid: false, reason: `Title mismatch: ${titleScore.toFixed(2)} (${candTitle} vs ${title})` };
     }
 
-    // Gate 2: Artist Verification (must be >= 0.70 similarity)
-    const artistScore = matchLyricsArtist(artist, candArtist);
-    if (artistScore < 0.70) {
+    // Gate 2: Artist Verification (skipped if source track has no artist metadata)
+    const artistScore = hasTargetArtist ? matchLyricsArtist(artist, candArtist) : 0.75;
+    if (hasTargetArtist && artistScore < 0.70) {
       return { valid: false, reason: `Artist mismatch: ${artistScore.toFixed(2)} (${candArtist} vs ${artist})` };
     }
 
@@ -1185,16 +1448,25 @@ function createWindow() {
     return { valid: true, lines, isSynced: true, score: totalScore };
   }
 
-  async function handleGetLyrics(_, track) {
-    if (!track || (!track.title && !track.name)) {
-      return { lines: [], provider: null };
+  const lyricsCache = new Map(); // cacheKey -> { value, expiresAt }
+  const lyricsInFlight = new Map();
+
+  function setLyricsCache(key, value, ttlMs) {
+    if (lyricsCache.has(key)) lyricsCache.delete(key);
+    else if (lyricsCache.size >= 150) {
+      const oldest = lyricsCache.keys().next().value;
+      if (oldest !== undefined) lyricsCache.delete(oldest);
     }
+    lyricsCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  }
+
+  async function fetchVerifiedLyrics(track) {
     const rawTitle = track.title || track.name || '';
     const rawArtist = track.artist || (track.artists ? track.artists.map((a) => a.name).join(', ') : '');
     const duration = track.duration || (track.durationMs ? track.durationMs / 1000 : (track.duration_ms ? track.duration_ms / 1000 : 0));
     const cleanAlbum = cleanLyricsString(track.album || '');
 
-    const cleanTitle = cleanLyricsString(rawTitle);
+    const cleanTitle = cleanLyricsString(rawTitle) || rawTitle.trim();
     const cleanArtist = cleanLyricsString(rawArtist);
     const primaryArtist = cleanArtist.split(/[,&/]/)[0].trim();
     const userAgent = 'ksync/1.0.0 (https://github.com/kiru-studio/Ksync)';
@@ -1202,97 +1474,143 @@ function createWindow() {
     console.log('[Lyrics Multi-Layer] Checking:', { cleanTitle, cleanArtist, primaryArtist, duration });
 
     // Layer 1: Exact GET signature match
-    try {
-      let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}`;
-      if (duration > 0) url += `&duration=${Math.round(duration)}`;
-      if (cleanAlbum) url += `&album_name=${encodeURIComponent(cleanAlbum)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const data = await res.json();
-        const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
-        if (v.valid && v.isSynced) {
-          console.log('[Lyrics] Layer 1 Exact Match found:', v.lines.length, 'lines');
-          return { lines: v.lines, provider: 'LRCLIB (Exact Synced)' };
+    if (cleanTitle && cleanArtist && (cleanArtist !== primaryArtist || cleanAlbum || duration > 0)) {
+      try {
+        let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(cleanArtist)}`;
+        if (duration > 0) url += `&duration=${Math.round(duration)}`;
+        if (cleanAlbum) url += `&album_name=${encodeURIComponent(cleanAlbum)}`;
+        const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const data = await res.json();
+          const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
+          if (v.valid && v.isSynced) {
+            console.log('[Lyrics] Layer 1 Exact Match found:', v.lines.length, 'lines');
+            return { lines: v.lines, provider: 'LRCLIB (Exact Synced)' };
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     // Layer 2: Clean Title + Primary Artist + Duration via GET
-    try {
-      let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
-      if (duration > 0) url += `&duration=${Math.round(duration)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const data = await res.json();
-        const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
-        if (v.valid && v.isSynced) {
-          console.log('[Lyrics] Layer 2 Primary Artist Match found:', v.lines.length, 'lines');
-          return { lines: v.lines, provider: 'LRCLIB (Synced)' };
+    if (cleanTitle && primaryArtist) {
+      try {
+        let url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
+        if (duration > 0) url += `&duration=${Math.round(duration)}`;
+        const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const data = await res.json();
+          const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
+          if (v.valid && v.isSynced) {
+            console.log('[Lyrics] Layer 2 Primary Artist Match found:', v.lines.length, 'lines');
+            return { lines: v.lines, provider: 'LRCLIB (Synced)' };
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
-    // Layer 3: Clean Title + Primary Artist (without duration param, duration verified post-fetch)
-    try {
-      const url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const data = await res.json();
-        const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
-        if (v.valid && v.isSynced) {
-          console.log('[Lyrics] Layer 3 Match found:', v.lines.length, 'lines');
-          return { lines: v.lines, provider: 'LRCLIB (Synced)' };
+    // Layer 3: Clean Title + Primary Artist (only when Layer 2 included duration)
+    if (cleanTitle && primaryArtist && duration > 0) {
+      try {
+        const url = `https://lrclib.net/api/get?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
+        const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const data = await res.json();
+          const v = validateLyricsCandidate(data, rawTitle, rawArtist, duration);
+          if (v.valid && v.isSynced) {
+            console.log('[Lyrics] Layer 3 Match found:', v.lines.length, 'lines');
+            return { lines: v.lines, provider: 'LRCLIB (Synced)' };
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     // Layer 4: Field Search (/api/search?track_name=...&artist_name=...)
-    try {
-      const url = `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}&artist_name=${encodeURIComponent(primaryArtist)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const results = await res.json();
-        if (Array.isArray(results) && results.length > 0) {
-          const candidates = [];
-          for (const item of results) {
-            const v = validateLyricsCandidate(item, rawTitle, rawArtist, duration);
-            if (v.valid) candidates.push(v);
-          }
-          if (candidates.length > 0) {
-            candidates.sort((a, b) => b.score - a.score);
-            const best = candidates[0];
-            console.log('[Lyrics] Layer 4 Field Search Match found:', best.lines.length, 'lines');
-            return { lines: best.lines, provider: best.isSynced ? 'LRCLIB (Synced)' : 'LRCLIB' };
+    if (cleanTitle) {
+      try {
+        let url = `https://lrclib.net/api/search?track_name=${encodeURIComponent(cleanTitle)}`;
+        if (primaryArtist) url += `&artist_name=${encodeURIComponent(primaryArtist)}`;
+        const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const results = await res.json();
+          if (Array.isArray(results) && results.length > 0) {
+            const candidates = [];
+            for (const item of results) {
+              const v = validateLyricsCandidate(item, rawTitle, rawArtist, duration);
+              if (v.valid) candidates.push(v);
+            }
+            if (candidates.length > 0) {
+              candidates.sort((a, b) => b.score - a.score);
+              const best = candidates[0];
+              console.log('[Lyrics] Layer 4 Field Search Match found:', best.lines.length, 'lines');
+              return { lines: best.lines, provider: best.isSynced ? 'LRCLIB (Synced)' : 'LRCLIB' };
+            }
           }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     // Layer 5: Fallback Full Search with Strict Multi-Layer Scoring
-    try {
-      const query = `${cleanTitle} ${primaryArtist}`.trim();
-      const url = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
-      const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const results = await res.json();
-        if (Array.isArray(results) && results.length > 0) {
-          const candidates = [];
-          for (const item of results) {
-            const v = validateLyricsCandidate(item, rawTitle, rawArtist, duration);
-            if (v.valid) candidates.push(v);
-          }
-          if (candidates.length > 0) {
-            candidates.sort((a, b) => b.score - a.score);
-            const best = candidates[0];
-            console.log('[Lyrics] Layer 5 Search Match found:', best.lines.length, 'lines');
-            return { lines: best.lines, provider: best.isSynced ? 'LRCLIB (Synced)' : 'LRCLIB' };
+    if (cleanTitle) {
+      try {
+        const query = `${cleanTitle} ${primaryArtist}`.trim();
+        const url = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
+        const res = await fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const results = await res.json();
+          if (Array.isArray(results) && results.length > 0) {
+            const candidates = [];
+            for (const item of results) {
+              const v = validateLyricsCandidate(item, rawTitle, rawArtist, duration);
+              if (v.valid) candidates.push(v);
+            }
+            if (candidates.length > 0) {
+              candidates.sort((a, b) => b.score - a.score);
+              const best = candidates[0];
+              console.log('[Lyrics] Layer 5 Search Match found:', best.lines.length, 'lines');
+              return { lines: best.lines, provider: best.isSynced ? 'LRCLIB (Synced)' : 'LRCLIB' };
+            }
           }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     console.log('[Lyrics] Multi-layer verification exhausted. No verified lyrics found for track:', cleanTitle);
     return { lines: [], provider: null };
+  }
+
+  async function handleGetLyrics(_, track) {
+    if (!track || (!track.title && !track.name)) {
+      return { lines: [], provider: null };
+    }
+    const rawTitle = track.title || track.name || '';
+    const rawArtist = track.artist || (track.artists ? track.artists.map((a) => a.name).join(', ') : '');
+    const duration = track.duration || (track.durationMs ? track.durationMs / 1000 : (track.duration_ms ? track.duration_ms / 1000 : 0));
+    const cacheKey = `${normalizeLyricsStr(rawTitle) || rawTitle.toLowerCase().trim()}:::${normalizeLyricsStr(rawArtist) || rawArtist.toLowerCase().trim()}:::${Math.round(duration || 0)}`;
+
+    const cached = lyricsCache.get(cacheKey);
+    if (cached) {
+      if (Date.now() < cached.expiresAt) {
+        return cached.value;
+      }
+      lyricsCache.delete(cacheKey);
+    }
+
+    if (lyricsInFlight.has(cacheKey)) {
+      return lyricsInFlight.get(cacheKey);
+    }
+
+    const job = fetchVerifiedLyrics(track)
+      .then((res) => {
+        const hasLines = Array.isArray(res?.lines) && res.lines.length > 0;
+        setLyricsCache(cacheKey, res, hasLines ? 15 * 60 * 1000 : 2 * 60 * 1000);
+        return res;
+      })
+      .finally(() => {
+        lyricsInFlight.delete(cacheKey);
+      });
+
+    lyricsInFlight.set(cacheKey, job);
+    return job;
   }
 
   ipcMain.handle('media-get-lyrics', handleGetLyrics);
@@ -1301,7 +1619,11 @@ function createWindow() {
   // Per-App Audio Session Volume (Pure Windows WASAPI via smtc-bridge)
   function handleSetAppVolume(_, payload) {
     const rawVolume = typeof payload === 'object' && payload !== null ? payload.volume : payload;
-    const clamped = Math.max(0, Math.min(100, Math.round(Number(rawVolume) || 0)));
+    const parsed = Number(rawVolume);
+    if (!Number.isFinite(parsed)) {
+      return { ok: false, error: 'Invalid volume' };
+    }
+    const clamped = Math.max(0, Math.min(100, Math.round(parsed)));
     cachedSpotifyVolume = clamped;
     lastSetSpotifyVolumeTime = Date.now();
 
@@ -1326,9 +1648,18 @@ function createWindow() {
     return { ok: true, volume: clamped };
   }
 
-  function handleGetAppVolume() {
+  async function handleGetAppVolume() {
     if (smtcProcess && smtcProcess.stdin) {
       sendSmtcCommand({ cmd: 'getAppVolume' });
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          resolve({ volume: cachedSpotifyVolume ?? 50 });
+        }, 400);
+        pendingAppVolumeResolvers.push((val) => {
+          clearTimeout(timer);
+          resolve(val);
+        });
+      });
     }
     return { volume: cachedSpotifyVolume ?? 50 };
   }
@@ -1404,26 +1735,12 @@ function createWindow() {
   ipcMain.handle('smtc-skip-next', () => sendSmtcCommand({ cmd: 'next' }));
   ipcMain.handle('smtc-skip-previous', () => sendSmtcCommand({ cmd: 'previous' }));
   ipcMain.handle('smtc-skip-n', async (_, count) => {
-    const steps = Math.min(Math.max(1, count || 1), 30);
-    console.log('[Main] smtc-skip-n called with count:', count, 'steps:', steps);
-    for (let i = 0; i < steps; i++) {
-      sendSmtcCommand({ cmd: 'next' });
-      if (i < steps - 1) {
-        await new Promise((r) => setTimeout(r, 280));
-      }
-    }
-    return { ok: true };
+    console.log('[Main] smtc-skip-n called with count:', count);
+    return executeSmtcSteps('next', count);
   });
   ipcMain.handle('smtc-skip-prev-n', async (_, count) => {
-    const steps = Math.min(Math.max(1, count || 1), 30);
-    console.log('[Main] smtc-skip-prev-n called with count:', count, 'steps:', steps);
-    for (let i = 0; i < steps; i++) {
-      sendSmtcCommand({ cmd: 'previous' });
-      if (i < steps - 1) {
-        await new Promise((r) => setTimeout(r, 280));
-      }
-    }
-    return { ok: true };
+    console.log('[Main] smtc-skip-prev-n called with count:', count);
+    return executeSmtcSteps('previous', count);
   });
   ipcMain.handle('smtc-seek', (_, positionMs) => sendSmtcCommand({ cmd: 'seek', positionMs }));
   ipcMain.handle('smtc-set-shuffle', (_, state) => {
@@ -1521,16 +1838,17 @@ function createWindow() {
   });
 
   ipcMain.handle('get-current-peek-data', () => lastTrackPeekData);
+  ipcMain.handle('get-current-accent', () => lastExtractedAccent);
 
-  ipcMain.handle('dismiss-track-peek', () => {
-    dismissTrackPeek();
+  ipcMain.handle('dismiss-track-peek', (_, force = true) => {
+    dismissTrackPeek(force !== false);
     return { ok: true };
   });
 
   ipcMain.on('save-extracted-accent', (event, accent) => {
     if (accent && accent.hex) {
       lastExtractedAccent = accent;
-      broadcastToDocks('extracted-accent-sync', accent);
+      broadcastToThemeWindows('extracted-accent-sync', accent);
     }
   });
 
@@ -1539,12 +1857,11 @@ function createWindow() {
   ipcMain.handle('save-settings', (_, newSettings) => {
     const updated = settingsStore.saveSettings(newSettings);
     syncDockWindows();
-    broadcastToDocks('settings-changed', updated);
+    broadcastToThemeWindows('settings-changed', updated);
     if (isSettingsActive()) showDock();
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       const b = getDockBounds(screen.getPrimaryDisplay());
       settingsWindow.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
-      settingsWindow.webContents.send('settings-changed', updated);
     }
     if (newSettings && newSettings.behavior && discordRPC) {
       if (typeof newSettings.behavior.discordRPC === 'boolean') {
@@ -1567,12 +1884,18 @@ function createWindow() {
     const def = settingsStore.resetSettings();
     syncSmtcPlatformConfig(def);
     syncDockWindows();
-    broadcastToDocks('settings-changed', def);
+    broadcastToThemeWindows('settings-changed', def);
     if (isSettingsActive()) showDock();
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       const b = getDockBounds(screen.getPrimaryDisplay());
       settingsWindow.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
-      settingsWindow.webContents.send('settings-changed', def);
+    }
+    if (discordRPC && def.behavior) {
+      discordRPC.setEnabled(!!def.behavior.discordRPC);
+      discordRPC.setPartySync(!!def.behavior.discordPartySync);
+      if (def.behavior.discordClientId) {
+        discordRPC.setClientId(def.behavior.discordClientId);
+      }
     }
     updateTrayMenu();
     return def;
@@ -1581,7 +1904,7 @@ function createWindow() {
     const s = settingsStore.loadSettings();
     const isPinned = !s.position?.pinned;
     const updated = settingsStore.saveSettings({ position: { pinned: isPinned } });
-    broadcastToDocks('settings-changed', updated);
+    broadcastToThemeWindows('settings-changed', updated);
     if (isPinned) {
       showDock();
     }
@@ -1592,11 +1915,10 @@ function createWindow() {
     const clamped = Math.min(Math.max(Number(height) || 190, 140), 320);
     const updated = settingsStore.saveSettings({ position: { height: clamped } });
     syncDockWindows();
-    broadcastToDocks('settings-changed', updated);
+    broadcastToThemeWindows('settings-changed', updated);
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       const b = getDockBounds(screen.getPrimaryDisplay());
       settingsWindow.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
-      settingsWindow.webContents.send('settings-changed', updated);
     }
     return clamped;
   });
@@ -1604,11 +1926,10 @@ function createWindow() {
     const clamped = Math.min(Math.max(Number(width) || 340, 260), 520);
     const updated = settingsStore.saveSettings({ position: { sidebarWidth: clamped } });
     syncDockWindows();
-    broadcastToDocks('settings-changed', updated);
+    broadcastToThemeWindows('settings-changed', updated);
     if (settingsWindow && !settingsWindow.isDestroyed()) {
       const b = getDockBounds(screen.getPrimaryDisplay());
       settingsWindow.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
-      settingsWindow.webContents.send('settings-changed', updated);
     }
     return clamped;
   });
@@ -1626,6 +1947,10 @@ function createWindow() {
   });
   ipcMain.handle('open-settings-window', () => {
     openSettingsWindow();
+    return { ok: true };
+  });
+  ipcMain.handle('open-settings-tab', (_, tab, focusSection) => {
+    openSettingsWindow({ tab, focusSection });
     return { ok: true };
   });
   ipcMain.handle('is-settings-open', () => isSettingsOpen());
@@ -1690,6 +2015,7 @@ function createWindow() {
       return false;
     }
   });
+    }
 
   } catch (err) {
     console.error('[Main] createWindow error:', err);
@@ -1711,7 +2037,7 @@ function isCursorInsideAnyDock() {
     const pt = screen.getCursorScreenPoint();
     const activeDisplays = getActiveDisplaysForDock();
     for (const disp of activeDisplays) {
-      const b = getDockBounds(disp);
+      const b = isCompactMode ? getCompactDockBounds(disp) : getDockBounds(disp);
       const isInside = pt.x >= b.x && pt.x <= (b.x + b.width) && pt.y >= b.y && pt.y <= (b.y + b.height);
       if (isInside) return true;
     }
@@ -1736,9 +2062,17 @@ function broadcastSettingsState() {
   broadcastToDocks('settings-window-state', { isOpen: open });
 }
 
-function openSettingsWindow() {
+let pendingSettingsNav = null;
+
+function openSettingsWindow(navOptions = null) {
   const primary = screen.getPrimaryDisplay();
   const dockB = getDockBounds(primary);
+  if (navOptions && (navOptions.tab || navOptions.focusSection)) {
+    pendingSettingsNav = {
+      tab: navOptions.tab || null,
+      focusSection: navOptions.focusSection || null,
+    };
+  }
 
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     if (settingsWindow.isMinimized()) settingsWindow.restore();
@@ -1749,6 +2083,14 @@ function openSettingsWindow() {
     showDock();
     setTimeout(showDock, 150);
     settingsWindow.webContents.send('dock-dimensions', { width: dockB.width, height: dockB.height, mode: dockB.mode });
+    sendToWindow(settingsWindow, 'bridge-status-changed', PlaybackBridgeService.getStatus());
+    if (lastExtractedAccent) {
+      sendToWindow(settingsWindow, 'extracted-accent-sync', lastExtractedAccent);
+    }
+    if (pendingSettingsNav) {
+      sendToWindow(settingsWindow, 'settings-navigate', pendingSettingsNav);
+      pendingSettingsNav = null;
+    }
     return;
   }
 
@@ -1773,7 +2115,25 @@ function openSettingsWindow() {
     },
   });
 
-  settingsWindow.loadFile(path.join(__dirname, 'dist', 'index.html'), { hash: 'settings' });
+  attachExternalLinkHandler(settingsWindow.webContents);
+  const query = {};
+  if (lastExtractedAccent) {
+    query.accent = lastExtractedAccent.hex || '';
+    query.rgb = lastExtractedAccent.rgb || '';
+    query.soft = lastExtractedAccent.soft || '';
+    query.glow = lastExtractedAccent.glow || '';
+  }
+  if (pendingSettingsNav?.tab) {
+    query.tab = String(pendingSettingsNav.tab);
+  }
+  if (pendingSettingsNav?.focusSection) {
+    query.section = String(pendingSettingsNav.focusSection);
+  }
+  const settingsLoadOptions = {
+    hash: 'settings',
+    ...(Object.keys(query).length > 0 ? { query } : {}),
+  };
+  settingsWindow.loadFile(path.join(__dirname, 'dist', 'index.html'), settingsLoadOptions);
 
   settingsWindow.once('ready-to-show', () => {
     const appIcon = getAppIcon();
@@ -1794,11 +2154,19 @@ function openSettingsWindow() {
       height: currentDockBounds.height,
       mode: currentDockBounds.mode,
     });
+    if (lastExtractedAccent) {
+      sendToWindow(settingsWindow, 'extracted-accent-sync', lastExtractedAccent);
+    }
+    sendToWindow(settingsWindow, 'bridge-status-changed', PlaybackBridgeService.getStatus());
     if (lastBroadcastedPlayerState) {
       settingsWindow.webContents.send('smtc-player-state', lastBroadcastedPlayerState);
     }
     if (cachedAudioDevices.length > 0) {
       settingsWindow.webContents.send('audio-devices-changed', cachedAudioDevices);
+    }
+    if (pendingSettingsNav) {
+      sendToWindow(settingsWindow, 'settings-navigate', pendingSettingsNav);
+      pendingSettingsNav = null;
     }
   });
 
@@ -1854,6 +2222,27 @@ function openSettingsWindow() {
   });
 }
 
+function normalizeTrackKey(title, artist) {
+  return `${String(title || '').toLowerCase().trim()}:::${String(artist || '').toLowerCase().trim()}`;
+}
+
+function findCachedTrackArt(title, artist) {
+  const targetKey = normalizeTrackKey(title, artist);
+  if (!title) return null;
+  if (
+    lastBroadcastedPlayerState &&
+    lastBroadcastedPlayerState.artBase64 &&
+    normalizeTrackKey(lastBroadcastedPlayerState.title, lastBroadcastedPlayerState.artist) === targetKey
+  ) {
+    return lastBroadcastedPlayerState.artBase64;
+  }
+  for (const list of platformTrackHistory.values()) {
+    const match = list.find((t) => t.normKey === targetKey && t.albumArt);
+    if (match) return match.albumArt;
+  }
+  return null;
+}
+
 function getOrCreatePeekWindow() {
   if (peekWindow && !peekWindow.isDestroyed()) {
     return peekWindow;
@@ -1890,7 +2279,26 @@ function getOrCreatePeekWindow() {
   });
 
   peekWindow.setAlwaysOnTop(true, 'screen-saver');
-  peekWindow.loadFile(path.join(__dirname, 'dist', 'index.html'), { hash: 'peek' });
+  attachExternalLinkHandler(peekWindow.webContents);
+  const loadOptions = {
+    hash: 'peek',
+    ...(lastExtractedAccent ? {
+      query: {
+        accent: lastExtractedAccent.hex || '',
+        rgb: lastExtractedAccent.rgb || '',
+        soft: lastExtractedAccent.soft || '',
+        glow: lastExtractedAccent.glow || '',
+      }
+    } : {}),
+  };
+  peekWindow.loadFile(path.join(__dirname, 'dist', 'index.html'), loadOptions);
+
+  peekWindow.webContents.once('did-finish-load', () => {
+    sendToWindow(peekWindow, 'settings-changed', settingsStore.loadSettings());
+    if (lastExtractedAccent) {
+      sendToWindow(peekWindow, 'extracted-accent-sync', lastExtractedAccent);
+    }
+  });
 
   peekWindow.on('closed', () => {
     peekWindow = null;
@@ -1900,17 +2308,64 @@ function getOrCreatePeekWindow() {
 }
 
 let lastTrackPeekData = null;
+let lastPeekShowTimestamp = 0;
+let peekRequestToken = 0;
+let pendingPeekReveal = false;
+let pendingPeekRevealTimeout = null;
 
 function showTrackPeek(trackData) {
-  lastTrackPeekData = trackData;
+  if (!trackData || !trackData.title) return;
+
   const settings = settingsStore.loadSettings();
   if (settings.behavior?.trackChangePeek === false) return;
   if (isVisible && !process.argv.includes('--test-peek')) return; // Do not peek if dock is already open/visible
   if (isSettingsOpen() && !process.argv.includes('--test-peek')) return; // Do not peek if settings window is open
 
-  const win = getOrCreatePeekWindow();
+  const fallbackArt = trackData.albumArt || findCachedTrackArt(trackData.title, trackData.artist) || null;
+  const enrichedTrack = {
+    ...trackData,
+    albumArt: fallbackArt,
+  };
+  delete enrichedTrack.isArtPatch;
 
-  // Position at top center of target display
+  const prevKey = lastTrackPeekData ? normalizeTrackKey(lastTrackPeekData.title, lastTrackPeekData.artist) : null;
+  const nextKey = normalizeTrackKey(enrichedTrack.title, enrichedTrack.artist);
+  const isSameTrack = Boolean(prevKey && prevKey === nextKey);
+  const incomingIsArtPatch = Boolean(trackData.isArtPatch);
+
+  const win = getOrCreatePeekWindow();
+  const isCurrentlyActive = Boolean(win && !win.isDestroyed() && (win.isVisible() || pendingPeekReveal));
+
+  // Explicit in-place art patch from renderer (must match active track; never re-opens dismissed peek)
+  if (incomingIsArtPatch) {
+    if (!isSameTrack || !isCurrentlyActive) return;
+    if (enrichedTrack.albumArt && enrichedTrack.albumArt !== lastTrackPeekData.albumArt) {
+      lastTrackPeekData = { ...lastTrackPeekData, albumArt: enrichedTrack.albumArt };
+      sendToWindow(win, 'track-peek-data', { ...lastTrackPeekData, isArtPatch: true });
+    }
+    return;
+  }
+
+  // Deduplicate rapid multi-monitor triggerTrackPeek calls for the same track
+  if (isSameTrack && (isCurrentlyActive || Date.now() - lastPeekShowTimestamp < 2500)) {
+    if (enrichedTrack.albumArt && !lastTrackPeekData.albumArt && isCurrentlyActive) {
+      lastTrackPeekData = { ...lastTrackPeekData, albumArt: enrichedTrack.albumArt };
+      sendToWindow(win, 'track-peek-data', { ...lastTrackPeekData, isArtPatch: true });
+    }
+    return;
+  }
+
+  lastTrackPeekData = enrichedTrack;
+  const reqToken = ++peekRequestToken;
+  lastPeekShowTimestamp = Date.now();
+
+  if (pendingPeekRevealTimeout) {
+    clearTimeout(pendingPeekRevealTimeout);
+    pendingPeekRevealTimeout = null;
+  }
+  pendingPeekReveal = !win.isVisible();
+
+  // Position at top center of target display only when bounds actually change
   const d = getTargetDisplay();
   const b = d.bounds;
   const peekW = 380;
@@ -1918,25 +2373,70 @@ function showTrackPeek(trackData) {
   const peekX = Math.round(b.x + (b.width - peekW) / 2);
   const peekY = Math.round(b.y + 12);
 
-  win.setBounds({ x: peekX, y: peekY, width: peekW, height: peekH }, false);
-  win.setAlwaysOnTop(true, 'screen-saver');
+  try {
+    const curBounds = win.getBounds();
+    if (curBounds.x !== peekX || curBounds.y !== peekY || curBounds.width !== peekW || curBounds.height !== peekH) {
+      win.setBounds({ x: peekX, y: peekY, width: peekW, height: peekH }, false);
+    }
+  } catch (_) {}
 
-  if (win.showInactive) {
-    win.showInactive();
-  } else {
-    win.show();
-  }
+  const deliverAndReveal = () => {
+    if (!win || win.isDestroyed() || reqToken !== peekRequestToken) {
+      pendingPeekReveal = false;
+      return;
+    }
+    if (!process.argv.includes('--test-peek') && (isVisible || isSettingsOpen())) {
+      pendingPeekReveal = false;
+      return;
+    }
 
-  const sendData = () => {
-    if (win && !win.isDestroyed() && win.webContents) {
-      win.webContents.send('track-peek-data', trackData);
+    sendToWindow(win, 'settings-changed', settingsStore.loadSettings());
+    if (lastExtractedAccent) {
+      sendToWindow(win, 'extracted-accent-sync', lastExtractedAccent);
+    }
+    sendToWindow(win, 'track-peek-data', {
+      ...lastTrackPeekData,
+      isArtPatch: false,
+    });
+
+    if (!win.isVisible()) {
+      pendingPeekRevealTimeout = setTimeout(() => {
+        pendingPeekRevealTimeout = null;
+        pendingPeekReveal = false;
+        if (!win || win.isDestroyed() || reqToken !== peekRequestToken) return;
+        if (!process.argv.includes('--test-peek') && (isVisible || isSettingsOpen())) return;
+        win.setAlwaysOnTop(true, 'screen-saver');
+        if (win.showInactive) {
+          win.showInactive();
+        } else {
+          win.show();
+        }
+      }, 24);
+    } else {
+      pendingPeekReveal = false;
     }
   };
 
   if (win.webContents.isLoading()) {
-    win.webContents.once('did-finish-load', sendData);
+    win.webContents.once('did-finish-load', deliverAndReveal);
   } else {
-    sendData();
+    deliverAndReveal();
+  }
+
+  // If artwork is still missing, resolve via CatalogService and patch in-place without flickering
+  if (!enrichedTrack.albumArt && CatalogService && typeof CatalogService.resolveTrackMetadata === 'function') {
+    CatalogService.resolveTrackMetadata(enrichedTrack.title, enrichedTrack.artist, enrichedTrack.album)
+      .then((meta) => {
+        if (!meta?.albumArt) return;
+        if (reqToken !== peekRequestToken) return;
+        if (!lastTrackPeekData || normalizeTrackKey(lastTrackPeekData.title, lastTrackPeekData.artist) !== nextKey) return;
+        if (lastTrackPeekData.albumArt) return;
+        lastTrackPeekData = { ...lastTrackPeekData, albumArt: meta.albumArt };
+        if (win && !win.isDestroyed()) {
+          sendToWindow(win, 'track-peek-data', { ...lastTrackPeekData, isArtPatch: true });
+        }
+      })
+      .catch(() => {});
   }
 
   if (peekDismissTimeout) {
@@ -1945,18 +2445,26 @@ function showTrackPeek(trackData) {
   }
 }
 
-function dismissTrackPeek() {
+function dismissTrackPeek(force = false) {
+  if (!force && Date.now() - lastPeekShowTimestamp < 850) {
+    return;
+  }
+  pendingPeekReveal = false;
+  if (pendingPeekRevealTimeout) {
+    clearTimeout(pendingPeekRevealTimeout);
+    pendingPeekRevealTimeout = null;
+  }
   if (peekDismissTimeout) {
     clearTimeout(peekDismissTimeout);
     peekDismissTimeout = null;
   }
-  if (peekWindow && !peekWindow.isDestroyed()) {
+  if (peekWindow && !peekWindow.isDestroyed() && peekWindow.isVisible()) {
     peekWindow.hide();
   }
 }
 
 function showDock() {
-  dismissTrackPeek();
+  dismissTrackPeek(true);
   cancelHide();
   showGraceUntil = Date.now() + 600;
   isVisible = true;
@@ -1966,7 +2474,7 @@ function showDock() {
   for (const [dispId, win] of dockWindowsMap.entries()) {
     if (win && !win.isDestroyed()) {
       const disp = screen.getAllDisplays().find((d) => String(d.id) === dispId) || screen.getPrimaryDisplay();
-      const b = getDockBounds(disp);
+      const b = isCompactMode ? getCompactDockBounds(disp) : getDockBounds(disp);
 
       if (win.isMinimized()) {
         win.restore();
@@ -1974,6 +2482,7 @@ function showDock() {
       win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
       if (win.webContents) {
         win.webContents.send('dock-dimensions', { width: b.width, height: b.height, mode: b.mode });
+        win.webContents.send('compact-mode-changed', { isCompact: isCompactMode });
         win.webContents.send('dock-visible', true);
       }
       win.setOpacity(1);
@@ -1996,6 +2505,10 @@ function scheduleHide(delayMs = 30) {
   if (settings.position?.pinned) return;
   if (isSettingsActive()) return; // Keep dock visible as live preview while settings is actively in use
   if (initialLaunchPending || Date.now() < showGraceUntil) return;
+  if (delayMs <= 0) {
+    performHide();
+    return;
+  }
   if (hideTimeout) return;
   hideTimeout = setTimeout(() => {
     hideTimeout = null;
@@ -2021,7 +2534,7 @@ function performHide(force = false) {
     const pt = screen.getCursorScreenPoint();
     const activeDisplays = getActiveDisplaysForDock();
     for (const disp of activeDisplays) {
-      const b = getDockBounds(disp);
+      const b = isCompactMode ? getCompactDockBounds(disp) : getDockBounds(disp);
       const isActuallyInside = pt.x >= b.x && pt.x <= (b.x + b.width) && pt.y >= b.y && pt.y <= (b.y + b.height);
       if (!force && isActuallyInside) {
         return;
@@ -2078,7 +2591,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { targetDisplay: 'all' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2090,7 +2603,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { targetDisplay: 'primary' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2102,7 +2615,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { targetDisplay: 'cursor' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2114,7 +2627,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { targetDisplay: disp.id } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2141,7 +2654,7 @@ function buildTrayMenu() {
       label: isPinned ? '✓ Dock Pinned (Always Open)' : 'Pin Dock (Always Open)',
       click: () => {
         const updated = settingsStore.saveSettings({ position: { pinned: !isPinned } });
-        broadcastToDocks('settings-changed', updated);
+        broadcastToThemeWindows('settings-changed', updated);
         if (!isPinned) showDock();
         updateTrayMenu();
       },
@@ -2158,7 +2671,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { mode: 'top' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2170,7 +2683,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { mode: 'left' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2182,7 +2695,7 @@ function buildTrayMenu() {
           click: () => {
             const updated = settingsStore.saveSettings({ position: { mode: 'right' } });
             syncDockWindows();
-            broadcastToDocks('settings-changed', updated);
+            broadcastToThemeWindows('settings-changed', updated);
             showDock();
             updateTrayMenu();
           },
@@ -2251,6 +2764,7 @@ function createTray() {
   const trayIconPath = path.join(__dirname, 'assets', 'tray-icon.png');
   const whiteLogoPath = path.join(__dirname, 'assets', 'k-logo-white.png');
   const blackLogoPath = path.join(__dirname, 'assets', 'k-logo-black.png');
+  const fallbackPath = path.join(__dirname, 'assets', 'tray-fallback.png');
   let iconPath = fs.existsSync(trayIconPath) ? trayIconPath : (fs.existsSync(whiteLogoPath) ? whiteLogoPath : (fs.existsSync(blackLogoPath) ? blackLogoPath : null));
   if (!iconPath && !fs.existsSync(fallbackPath)) {
     const assetsDir = path.join(__dirname, 'assets');
@@ -2281,6 +2795,11 @@ process.on('uncaughtException', (err) => {
 });
 
 app.whenReady().then(() => {
+  PlaybackBridgeService.on('status', (status) => {
+    broadcastToDocks('bridge-status-changed', status);
+    sendToWindow(settingsWindow, 'bridge-status-changed', status);
+  });
+  PlaybackBridgeService.start(app);
   startSmtcSidecar();
   createWindow();
   createTray();
@@ -2308,6 +2827,17 @@ function quitApp() {
   console.log('[Main] Quitting ksync application completely...');
   app.isQuiting = true;
 
+  // Flush any debounced settings writes before destroying windows/exiting
+  try {
+    settingsStore.flushSettings();
+  } catch (_) {}
+
+  clearDeepSleepPauseTimer();
+  if (startupGraceTimer) {
+    clearTimeout(startupGraceTimer);
+    startupGraceTimer = null;
+  }
+
   // 1. Destroy tray icon immediately so it vanishes from Windows notification area
   if (tray && !tray.isDestroyed()) {
     try {
@@ -2316,15 +2846,20 @@ function quitApp() {
     } catch (_) {}
   }
 
-  // 2. Unregister all global shortcuts
+  // 2. Clear polling timer & unregister global shortcuts
+  if (mousePollInterval) {
+    clearInterval(mousePollInterval);
+    mousePollInterval = null;
+  }
   try {
     globalShortcut.unregisterAll();
   } catch (_) {}
 
-  // 3. Destroy RPC and child processes
+  // 3. Destroy RPC, playback bridge, and child processes
   if (discordRPC) {
     try { discordRPC.destroy(); } catch (_) {}
   }
+  try { PlaybackBridgeService.stop(); } catch (_) {}
   if (smtcProcess) {
     try { smtcProcess.kill(); } catch (_) {}
     smtcProcess = null;

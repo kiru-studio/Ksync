@@ -49,12 +49,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onMouseLeave: () => ipcRenderer.send('mouse-leave'),
   scrollHide: () => ipcRenderer.send('scroll-hide'),
 
-  // Zero-Auth Public Catalog Queue & Lyrics APIs
+  // Zero-Auth Public Catalog Queue, Silent Playback & Lyrics APIs
   mediaGetQueue: (currentTrack) => ipcRenderer.invoke('media-get-queue', currentTrack),
+  mediaPlayTrack: (payload) => ipcRenderer.invoke('media-play-track', payload),
   mediaGetLyrics: (track) => ipcRenderer.invoke('media-get-lyrics', track),
   // Transition aliases (zero Spotify Web API)
   spotifyGetQueue: (currentTrack) => ipcRenderer.invoke('media-get-queue', currentTrack),
   spotifyGetLyrics: (track) => ipcRenderer.invoke('media-get-lyrics', track),
+
+  // Zero-Tab Local Playback Bridge APIs
+  getBridgeStatus: () => ipcRenderer.invoke('get-bridge-status'),
+  onBridgeStatusChanged: (callback) => {
+    const sub = (event, status) => callback(status);
+    ipcRenderer.on('bridge-status-changed', sub);
+    return () => ipcRenderer.removeListener('bridge-status-changed', sub);
+  },
+  openBridgeExtensionFolder: () => ipcRenderer.invoke('open-bridge-extension-folder'),
 
   // Local Persistent Favorites APIs
   favoritesList: () => ipcRenderer.invoke('favorites-list'),
@@ -94,6 +104,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setDockHeight: (height) => ipcRenderer.invoke('set-dock-height', height),
   setSidebarWidth: (width) => ipcRenderer.invoke('set-sidebar-width', width),
   openSettingsWindow: () => ipcRenderer.invoke('open-settings-window'),
+  openSettingsTab: (tab, focusSection) => ipcRenderer.invoke('open-settings-tab', tab, focusSection),
+  onSettingsNavigate: (callback) => {
+    const sub = (event, payload) => callback(payload);
+    ipcRenderer.on('settings-navigate', sub);
+    return () => ipcRenderer.removeListener('settings-navigate', sub);
+  },
   closeSettingsWindow: () => ipcRenderer.invoke('close-settings'),
   minimizeSettingsWindow: () => ipcRenderer.invoke('minimize-settings'),
   getDockDimensions: () => ipcRenderer.invoke('get-dock-dimensions'),
@@ -146,8 +162,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   updateDiscordRPC: (trackInfo) => ipcRenderer.invoke('update-discord-rpc', trackInfo),
   triggerTrackPeek: (trackData) => ipcRenderer.invoke('trigger-track-peek', trackData),
-  dismissTrackPeek: () => ipcRenderer.invoke('dismiss-track-peek'),
+  dismissTrackPeek: (force = true) => ipcRenderer.invoke('dismiss-track-peek', force),
   getCurrentPeekData: () => ipcRenderer.invoke('get-current-peek-data'),
+  getCurrentAccent: () => ipcRenderer.invoke('get-current-accent'),
   onTrackPeekData: (callback) => {
     const sub = (event, data) => callback(data);
     ipcRenderer.on('track-peek-data', sub);

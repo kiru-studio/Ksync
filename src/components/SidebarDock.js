@@ -25,7 +25,15 @@ import {
 import MarqueeText from './MarqueeText';
 import MediaService from '../services/SpotifyService';
 import CircularAudioVisualizer from './CircularAudioVisualizer';
-import { getPlatformMeta } from '../utils/platforms';
+import {
+  getPlatformMeta,
+  DEFAULT_ALBUM_ART,
+  isTrackMatch,
+  formatTrackDuration,
+  resolveTrackPlatform,
+  shouldOfferBridgePrompt,
+  isTrackDirectlyPlayable,
+} from '../utils/platforms';
 
 const WAVE_BARS = [
   30, 42, 60, 80, 50, 38, 70, 95, 82, 58, 44, 76, 92, 100, 72, 48, 64, 88, 96,
@@ -39,42 +47,6 @@ function formatTime(seconds) {
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
-function formatDuration(msOrSec) {
-  if (!msOrSec) return '';
-  const totalSec = msOrSec > 1000 ? Math.floor(msOrSec / 1000) : Math.floor(msOrSec);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
-function cleanStringForMatch(str) {
-  if (!str) return '';
-  return str
-    .toLowerCase()
-    .replace(/\s*[\(\[](feat|ft|with|from|remaster|mix|version|deluxe|bonus|radio|edit|live|mono|stereo|anniversary).*?[\)\]]/gi, '')
-    .replace(/\s*-\s*(from|remaster|mix|version|radio|edit|live|mono|stereo|bonus|deluxe).*$/gi, '')
-    .replace(/[^a-z0-9]/gi, '')
-    .trim();
-}
-
-function isTrackMatch(track, currentTrack) {
-  if (!track || !currentTrack) return false;
-  if (track.id && currentTrack.id && !track.id.startsWith('smtc-') && !currentTrack.id.startsWith('smtc-')) {
-    if (track.id === currentTrack.id) return true;
-  }
-  if (track.uri && currentTrack.uri && track.uri === currentTrack.uri) return true;
-  const tTitle = cleanStringForMatch(track.title || track.name);
-  const cTitle = cleanStringForMatch(currentTrack.title || currentTrack.name);
-  if (!tTitle || !cTitle || tTitle !== cTitle) return false;
-  const tArtist = cleanStringForMatch(track.artist || (track.artists ? track.artists.map((a) => a.name).join(' ') : ''));
-  const cArtist = cleanStringForMatch(currentTrack.artist);
-  if (tArtist && cArtist) {
-    if (tArtist.includes(cArtist) || cArtist.includes(tArtist)) return true;
-    return tTitle.length >= 4;
-  }
-  return true;
 }
 
 export default function SidebarDock({
@@ -93,6 +65,7 @@ export default function SidebarDock({
   currentLyricIndex = -1,
   queue = null,
   favorites = [],
+  bridgeStatus = null,
   onPlayPause,
   onSkip,
   onVolumeChange,
@@ -106,6 +79,7 @@ export default function SidebarDock({
   onPlayTrack,
   onToggleFavorite,
   onHideDock,
+  onSetupBridge,
 }) {
   // Global System Volume state (matching top dock lyrics-volume-pill)
   const [displaySysVolume, setDisplaySysVolume] = useState(() => {
@@ -162,6 +136,7 @@ export default function SidebarDock({
   const spotifyTrackRef = useRef(null);
   const spotifyThrottleTimerRef = useRef(null);
   const pendingSpotifyVolRef = useRef(null);
+  const activeSpotifyDragCleanupRef = useRef(null);
 
   // Sync external volume prop only when not actively interacting
   useEffect(() => {
@@ -173,6 +148,7 @@ export default function SidebarDock({
   useEffect(() => {
     return () => {
       if (spotifyThrottleTimerRef.current) clearTimeout(spotifyThrottleTimerRef.current);
+      if (activeSpotifyDragCleanupRef.current) activeSpotifyDragCleanupRef.current();
     };
   }, []);
 
@@ -214,6 +190,7 @@ export default function SidebarDock({
     const calcVol = (clientX) => {
       if (!spotifyTrackRef.current) return localSpotifyVolume;
       const rect = spotifyTrackRef.current.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return localSpotifyVolume;
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
       return Math.round((clickX / rect.width) * 100);
     };
@@ -225,24 +202,61 @@ export default function SidebarDock({
       dispatchSpotifyVolume(calcVol(me.clientX), false);
     };
 
+    const cleanupDrag = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      activeSpotifyDragCleanupRef.current = null;
+    };
+
     const onPointerUp = (ue) => {
       setIsSpotifyDragging(false);
       isSpotifyDraggingRef.current = false;
       lastSpotifyInteractionRef.current = Date.now();
       dispatchSpotifyVolume(calcVol(ue.clientX), true);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
+      if (!isSpotifyHoveredRef.current && document.activeElement && spotifyTrackRef.current?.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+      cleanupDrag();
     };
 
+    if (activeSpotifyDragCleanupRef.current) activeSpotifyDragCleanupRef.current();
+    activeSpotifyDragCleanupRef.current = cleanupDrag;
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
   };
 
   const handleWheelSpotifyVolume = (e) => {
     e.preventDefault();
     e.stopPropagation();
     const delta = e.deltaY < 0 ? 4 : -4;
-    dispatchSpotifyVolume((localSpotifyVolume || 50) + delta, true);
+    const base = typeof localSpotifyVolume === 'number' ? localSpotifyVolume : 50;
+    dispatchSpotifyVolume(base + delta, true);
+  };
+
+  const handleSpotifyKeyDown = (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      const base = typeof localSpotifyVolume === 'number' ? localSpotifyVolume : 50;
+      dispatchSpotifyVolume(Math.min(100, base + 5), true);
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      const base = typeof localSpotifyVolume === 'number' ? localSpotifyVolume : 50;
+      dispatchSpotifyVolume(Math.max(0, base - 5), true);
+    }
+  };
+
+  const handleSpotifyLeave = (e) => {
+    isSpotifyHoveredRef.current = false;
+    setIsSpotifyHovered(false);
+    if (!isSpotifyDraggingRef.current) {
+      if (e?.currentTarget?.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
+    }
   };
 
   const toggleSpotifyMute = (e) => {
@@ -456,6 +470,7 @@ export default function SidebarDock({
   const calcGlobalVolFromEvent = useCallback((e) => {
     if (!globalVolTrackRef.current) return displaySysVolume;
     const rect = globalVolTrackRef.current.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return displaySysVolume;
     const clickX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
     const percentage = clickX / rect.width;
     return Math.round(percentage * 100);
@@ -539,10 +554,12 @@ export default function SidebarDock({
   const handleGlobalKeyDown = (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       const newVol = Math.min(100, displaySysVolume + 5);
       dispatchSysVolumeChange(newVol, true);
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       const newVol = Math.max(0, displaySysVolume - 5);
       dispatchSysVolumeChange(newVol, true);
     }
@@ -630,7 +647,7 @@ export default function SidebarDock({
 
   const currentIndexInQueue = useMemo(() => {
     if (!queueItems.length || !currentTrack) return -1;
-    return queueItems.findIndex((t) => isTrackMatch(t, currentTrack));
+    return queueItems.findIndex((t) => !!t.isCurrent || isTrackMatch(t, currentTrack));
   }, [queueItems, currentTrack]);
 
   const nextTrack = useMemo(() => {
@@ -643,6 +660,41 @@ export default function SidebarDock({
     }
     return null;
   }, [queueItems, currentIndexInQueue]);
+
+  const [bridgePromptActive, setBridgePromptActive] = useState(false);
+  const bridgePromptTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current);
+    };
+  }, []);
+
+  const triggerBridgePrompt = useCallback(() => {
+    setBridgePromptActive(true);
+    if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current);
+    bridgePromptTimerRef.current = setTimeout(() => setBridgePromptActive(false), 2600);
+  }, []);
+
+  const handleQueueItemActivate = useCallback(
+    async (itemRef, queueOffset, item, contextUri) => {
+      if (!onPlayTrack) return;
+      const res = await onPlayTrack(itemRef, queueOffset, item, contextUri);
+      if (res?.needsBridge) {
+        triggerBridgePrompt();
+      }
+    },
+    [onPlayTrack, triggerBridgePrompt]
+  );
+
+  const activePlatform = resolveTrackPlatform(currentTrack, null);
+  const offerBridgeBar = useMemo(() => {
+    if (shouldOfferBridgePrompt(activePlatform, bridgeStatus)) return true;
+    const list = queueTab === 'favorites' ? filteredFavorites : queueItems;
+    return list.some((item) =>
+      shouldOfferBridgePrompt(resolveTrackPlatform(item, currentTrack), bridgeStatus)
+    );
+  }, [activePlatform, bridgeStatus, queueTab, filteredFavorites, queueItems, currentTrack]);
 
   // Queue Drawer hover handling with hysteresis
   const handleQueueMouseEnter = () => {
@@ -724,6 +776,7 @@ export default function SidebarDock({
     const calcSeek = (clientX) => {
       if (!seekTrackRef.current) return progress;
       const rect = seekTrackRef.current.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return progress;
       const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
       const pct = (clickX / rect.width) * 100;
       setHoverPercent(pct);
@@ -740,14 +793,17 @@ export default function SidebarDock({
       setIsSeekDragging(false);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
     };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
   };
 
   const handleProgressClick = (e) => {
     if (!duration || duration <= 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
     const clickX = e.clientX - rect.left;
     const pct = Math.max(0, Math.min(1, clickX / rect.width));
     const newSec = pct * duration;
@@ -757,6 +813,7 @@ export default function SidebarDock({
   const handleSeekMouseMove = (e) => {
     if (!duration) return;
     const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
     const x = e.clientX - rect.left;
     const pct = Math.max(0, Math.min(1, x / rect.width));
     setHoverPercent(pct * 100);
@@ -829,6 +886,12 @@ export default function SidebarDock({
         <div
           className={`sidebar-art-card ${isCircleArt ? 'circle-rotating-art' : ''} ${isPlaying ? 'is-playing' : 'is-paused'}`}
           onClick={toggleCircleArt}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleCircleArt();
+            }
+          }}
           role="button"
           tabIndex={0}
           aria-label={isCircleArt ? 'Switch to standard album art' : 'Switch to rotating circular vinyl art'}
@@ -847,11 +910,11 @@ export default function SidebarDock({
           )}
           <div className="sidebar-art-disc-inner">
             <img
-              src={currentTrack?.albumArt || '/default-album-art.png'}
+              src={currentTrack?.albumArt || DEFAULT_ALBUM_ART}
               alt=""
               className="sidebar-art-image"
               onError={(e) => {
-                e.currentTarget.src = '/default-album-art.png';
+                e.currentTarget.src = DEFAULT_ALBUM_ART;
               }}
             />
           </div>
@@ -1098,10 +1161,7 @@ export default function SidebarDock({
                 isSpotifyHoveredRef.current = true;
                 setIsSpotifyHovered(true);
               }}
-              onMouseLeave={() => {
-                isSpotifyHoveredRef.current = false;
-                setIsSpotifyHovered(false);
-              }}
+              onMouseLeave={handleSpotifyLeave}
             >
               <button
                 type="button"
@@ -1124,6 +1184,7 @@ export default function SidebarDock({
                 className={`sidebar-volume-slider ${showSidebarSpotifyVol ? 'expanded' : ''}`}
                 onPointerDown={handleSpotifyPointerDown}
                 onWheel={handleWheelSpotifyVolume}
+                onKeyDown={handleSpotifyKeyDown}
                 tabIndex={0}
                 role="slider"
                 aria-label={`${platformMeta.displayName} volume slider`}
@@ -1135,6 +1196,14 @@ export default function SidebarDock({
                   <div className="sidebar-vol-fill" style={{ width: `${localSpotifyVolume}%` }} />
                   <div className="sidebar-vol-thumb" style={{ left: `${localSpotifyVolume}%` }} />
                 </div>
+                {showSidebarSpotifyVol && (
+                  <div
+                    className="volume-hover-tooltip absolute -top-6 -translate-x-1/2 bg-[rgba(10,12,18,0.95)] text-white font-mono text-[10px] px-1.5 py-0.5 rounded border border-white/20 pointer-events-none z-30 shadow-lg whitespace-nowrap"
+                    style={{ left: `${localSpotifyVolume}%` }}
+                  >
+                    {localSpotifyVolume}%
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -1350,6 +1419,25 @@ export default function SidebarDock({
             </div>
           )}
 
+          {(offerBridgeBar || bridgePromptActive) && (
+            <div className={`bridge-inline-prompt sidebar-bridge-prompt ${bridgePromptActive ? 'is-highlighted' : ''}`}>
+              <span className="bridge-inline-text">
+                Connect Browser Bridge for silent play
+              </span>
+              <button
+                type="button"
+                className="bridge-inline-setup-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onSetupBridge) onSetupBridge();
+                  else MediaService.openSettingsTab('platforms', 'bridge');
+                }}
+              >
+                Setup
+              </button>
+            </div>
+          )}
+
           <div className="sidebar-queue-scroll-area" onWheel={(e) => e.stopPropagation()}>
             {queueTab === 'queue' ? (
               queueItems.length > 0 ? (
@@ -1358,27 +1446,28 @@ export default function SidebarDock({
                   const itemRef = item.uri || item.sourceUrl || item.id || null;
                   let queueOffset = isCur ? 0 : (currentIndexInQueue >= 0 ? idx - currentIndexInQueue : idx + 1);
                   if (!isCur && queueOffset === 0) queueOffset = 1;
+                  const isPlayable = isTrackDirectlyPlayable(item, currentTrack, queueItems, bridgeStatus);
 
                   return (
                     <div
                       key={item.id || item.uri || idx}
-                      className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''}`}
-                      onClick={() => onPlayTrack && onPlayTrack(itemRef, queueOffset, item, queue?.meta?.contextUri)}
+                      className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''} ${!isPlayable ? 'is-preview-only' : ''}`}
+                      onClick={() => handleQueueItemActivate(itemRef, queueOffset, item, queue?.meta?.contextUri)}
                       role="button"
                       tabIndex={0}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          onPlayTrack && onPlayTrack(itemRef, queueOffset, item, queue?.meta?.contextUri);
+                          handleQueueItemActivate(itemRef, queueOffset, item, queue?.meta?.contextUri);
                         }
                       }}
                     >
                       <img
-                        src={item.albumArt || '/default-album-art.png'}
+                        src={item.albumArt || DEFAULT_ALBUM_ART}
                         alt=""
                         className="sidebar-queue-item-art"
                         onError={(e) => {
-                          e.currentTarget.src = '/default-album-art.png';
+                          e.currentTarget.src = DEFAULT_ALBUM_ART;
                         }}
                       />
                       <div className="sidebar-queue-item-meta">
@@ -1388,8 +1477,16 @@ export default function SidebarDock({
                           {item.isHistory && !isCur ? ' · Played' : ''}
                         </div>
                       </div>
+                      {!isPlayable && !isCur && (
+                        <span
+                          className="queue-preview-pill compact"
+                          title="Connect Browser Bridge for silent playback"
+                        >
+                          Preview
+                        </span>
+                      )}
                       <span className="queue-item-time">
-                        {formatDuration(item.duration_ms || item.durationMs || item.duration)}
+                        {formatTrackDuration(item)}
                       </span>
                     </div>
                   );
@@ -1407,32 +1504,41 @@ export default function SidebarDock({
               filteredFavorites.map((fav, idx) => {
                 const isCur = isTrackMatch(fav, currentTrack);
                 const itemRef = fav.sourceUrl || fav.uri || fav.id || null;
+                const isPlayable = isTrackDirectlyPlayable(fav, currentTrack, queueItems, bridgeStatus);
                 return (
                   <div
                     key={fav.key || fav.id || idx}
-                    className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''}`}
-                    onClick={() => onPlayTrack && onPlayTrack(itemRef, isCur ? 0 : idx + 1, fav)}
+                    className={`sidebar-queue-item ${isCur ? 'is-playing-now' : ''} ${!isPlayable ? 'is-preview-only' : ''}`}
+                    onClick={() => handleQueueItemActivate(itemRef, isCur ? 0 : idx + 1, fav)}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        onPlayTrack && onPlayTrack(itemRef, isCur ? 0 : idx + 1, fav);
+                        handleQueueItemActivate(itemRef, isCur ? 0 : idx + 1, fav);
                       }
                     }}
                   >
                     <img
-                      src={fav.albumArt || '/default-album-art.png'}
+                      src={fav.albumArt || DEFAULT_ALBUM_ART}
                       alt=""
                       className="sidebar-queue-item-art"
                       onError={(e) => {
-                        e.currentTarget.src = '/default-album-art.png';
+                        e.currentTarget.src = DEFAULT_ALBUM_ART;
                       }}
                     />
                     <div className="sidebar-queue-item-meta">
                       <div className="queue-item-title">{fav.title || 'Unknown Title'}</div>
                       <div className="queue-item-artist">{fav.artist || 'Unknown Artist'}</div>
                     </div>
+                    {!isPlayable && !isCur && (
+                      <span
+                        className="queue-preview-pill compact"
+                        title="Connect Browser Bridge for silent playback"
+                      >
+                        Preview
+                      </span>
+                    )}
                     <button
                       type="button"
                       className="queue-fav-remove-btn"

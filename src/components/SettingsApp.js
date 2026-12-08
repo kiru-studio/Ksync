@@ -59,6 +59,8 @@ import {
   ChevronUp,
   Power,
   Target,
+  FolderOpen,
+  Globe,
 } from 'lucide-react';
 import { useSettings, PRESET_THEMES, DEFAULT_SETTINGS } from '../context/SettingsContext';
 import MediaService from '../services/SpotifyService';
@@ -158,8 +160,21 @@ export default function SettingsApp() {
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [hotkeyCombo, setHotkeyCombo] = useState('Ctrl + Alt + S');
   const [customHex, setCustomHex] = useState('');
-  const [appVersion, setAppVersion] = useState('2.6.0');
+  const [appVersion, setAppVersion] = useState('2.6.1');
   const [updateStatus, setUpdateStatus] = useState({ state: 'idle', percent: 0, version: null });
+  const [bridgeStatus, setBridgeStatus] = useState({
+    connected: false,
+    extensionConnected: false,
+    pearConnected: false,
+    platforms: { ytmusic: false, youtube: false, spotify: false },
+    activeTabs: [],
+    extensionPath: '',
+    port: 47293,
+  });
+  const [bridgeSectionFocused, setBridgeSectionFocused] = useState(false);
+  const [bridgeCopiedField, setBridgeCopiedField] = useState(null);
+  const bridgeSectionRef = useRef(null);
+  const bridgeCopyTimerRef = useRef(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [openAtLogin, setOpenAtLogin] = useState(false);
   const [dockDimensions, setDockDimensions] = useState({
@@ -304,6 +319,47 @@ export default function SettingsApp() {
     const api = typeof window !== 'undefined' && window.electronAPI;
     let unsubSmtc = null;
     let unsubAudioDevices = null;
+    let unsubDims = null;
+    let unsubUpdate = null;
+    let unsubNav = null;
+    let unsubBridge = null;
+
+    const normalizeSettingsTab = (tabName) => {
+      const t = String(tabName || '').trim().toLowerCase();
+      if (t === 'platforms' || t === 'bridge' || t === 'audio' || t === 'account') return 'account';
+      if (t === 'appearance' || t === 'layout' || t === 'position' || t === 'about') return t;
+      return null;
+    };
+
+    const navigateToSection = (payloadOrTab, maybeSection) => {
+      const rawTab = typeof payloadOrTab === 'object' ? payloadOrTab?.tab : payloadOrTab;
+      const rawSection =
+        typeof payloadOrTab === 'object'
+          ? (payloadOrTab?.focusSection || payloadOrTab?.section)
+          : maybeSection;
+      const nextTab = normalizeSettingsTab(rawTab);
+      if (nextTab) {
+        setActiveTab(nextTab);
+      }
+      if (String(rawSection || '').toLowerCase() === 'bridge') {
+        setTimeout(() => {
+          if (bridgeSectionRef.current) {
+            bridgeSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          setBridgeSectionFocused(true);
+          setTimeout(() => setBridgeSectionFocused(false), 2600);
+        }, 140);
+      }
+    };
+
+    try {
+      const params = new URLSearchParams(window.location.search || '');
+      const initialTab = params.get('tab');
+      const initialSection = params.get('section') || params.get('focusSection');
+      if (initialTab || initialSection) {
+        navigateToSection(initialTab, initialSection);
+      }
+    } catch (_) {}
 
     const handleFocus = () => {
       if (api && api.showDock) api.showDock();
@@ -328,7 +384,7 @@ export default function SettingsApp() {
         });
       }
       if (api.onDockDimensions) {
-        api.onDockDimensions((dims) => {
+        unsubDims = api.onDockDimensions((dims) => {
           if (dims) setDockDimensions(dims);
         });
       }
@@ -375,14 +431,29 @@ export default function SettingsApp() {
       }
 
       if (api.onUpdateStatus) {
-        api.onUpdateStatus((s) => {
+        unsubUpdate = api.onUpdateStatus((s) => {
           if (s) {
             setUpdateStatus(s);
             if (s.state !== 'checking') setIsCheckingUpdate(false);
           }
         });
       }
+
+      if (api.onSettingsNavigate) {
+        unsubNav = api.onSettingsNavigate((payload) => {
+          navigateToSection(payload);
+        });
+      }
     }
+
+    MediaService.getBridgeStatus()
+      .then((st) => {
+        if (st) setBridgeStatus(st);
+      })
+      .catch(() => {});
+    unsubBridge = MediaService.onBridgeStatusChanged((st) => {
+      if (st) setBridgeStatus(st);
+    });
 
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
@@ -396,6 +467,11 @@ export default function SettingsApp() {
     return () => {
       if (typeof unsubSmtc === 'function') unsubSmtc();
       if (typeof unsubAudioDevices === 'function') unsubAudioDevices();
+      if (typeof unsubDims === 'function') unsubDims();
+      if (typeof unsubUpdate === 'function') unsubUpdate();
+      if (typeof unsubNav === 'function') unsubNav();
+      if (typeof unsubBridge === 'function') unsubBridge();
+      if (bridgeCopyTimerRef.current) clearTimeout(bridgeCopyTimerRef.current);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -609,15 +685,13 @@ export default function SettingsApp() {
   const updateThemingWithHistory = useCallback(
     (partial) => {
       const nextTheming = { ...theming, ...partial };
-      setHistoryStack((prevStack) => {
-        const base = prevStack.length === 0 ? [theming] : prevStack.slice(0, historyIndex + 1);
-        const newStack = [...base, nextTheming].slice(-30);
-        setHistoryIndex(newStack.length - 1);
-        return newStack;
-      });
+      const base = historyStack.length === 0 ? [theming] : historyStack.slice(0, historyIndex + 1);
+      const newStack = [...base, nextTheming].slice(-30);
+      setHistoryStack(newStack);
+      setHistoryIndex(newStack.length - 1);
       updateSettings({ theming: partial });
     },
-    [theming, historyIndex, updateSettings]
+    [theming, historyStack, historyIndex, updateSettings]
   );
 
   const handleApplyPresetWithHistory = useCallback(
@@ -629,15 +703,13 @@ export default function SettingsApp() {
         ...p,
         preset: p.id,
       };
-      setHistoryStack((prevStack) => {
-        const base = prevStack.length === 0 ? [theming] : prevStack.slice(0, historyIndex + 1);
-        const newStack = [...base, nextTheming].slice(-30);
-        setHistoryIndex(newStack.length - 1);
-        return newStack;
-      });
+      const base = historyStack.length === 0 ? [theming] : historyStack.slice(0, historyIndex + 1);
+      const newStack = [...base, nextTheming].slice(-30);
+      setHistoryStack(newStack);
+      setHistoryIndex(newStack.length - 1);
       applyPreset(presetId);
     },
-    [presets, theming, historyIndex, applyPreset]
+    [presets, theming, historyStack, historyIndex, applyPreset]
   );
 
   const handleUndo = useCallback(() => {
@@ -1837,7 +1909,11 @@ export default function SettingsApp() {
                     <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginTop: '6px' }}>
                       <select
                         className="studio-select-dropdown"
-                        value={theming.lyricsFontFamily || 'system-ui'}
+                        value={
+                          theming.lyricsFontFamily === 'system-ui, -apple-system, sans-serif'
+                            ? 'system-ui'
+                            : (theming.lyricsFontFamily || 'system-ui')
+                        }
                         onChange={(e) => updateThemingWithHistory({ lyricsFontFamily: e.target.value })}
                         style={{ flex: 1, minWidth: 0 }}
                       >
@@ -1846,7 +1922,7 @@ export default function SettingsApp() {
                             ★ {theming.customFont.name} (Uploaded)
                           </option>
                         )}
-                        <option value="system-ui, -apple-system, sans-serif">System UI Sans (Default)</option>
+                        <option value="system-ui">System UI Sans (Default)</option>
                         <option value="'Inter', sans-serif">Inter (Modern Clean)</option>
                         <option value="'Montserrat', sans-serif">Montserrat (Geometric)</option>
                         <option value="'Outfit', sans-serif">Outfit (Editorial)</option>
@@ -4113,6 +4189,139 @@ export default function SettingsApp() {
               );
             })()}
 
+            {/* 6.05: Silent In-Tab Playback & Live Queue Bridge */}
+            {(() => {
+              const platFlags = bridgeStatus?.platforms || {};
+              const activeTabsList = Array.isArray(bridgeStatus?.activeTabs) ? bridgeStatus.activeTabs : [];
+              const bridgeConnected = Boolean(
+                bridgeStatus?.connected ||
+                  bridgeStatus?.extensionConnected ||
+                  bridgeStatus?.pearConnected ||
+                  platFlags.ytmusic ||
+                  platFlags.youtube ||
+                  platFlags.spotify
+              );
+
+              const copyBridgeText = async (field, text) => {
+                if (!text) return;
+                try {
+                  await navigator.clipboard.writeText(text);
+                  setBridgeCopiedField(field);
+                  if (bridgeCopyTimerRef.current) clearTimeout(bridgeCopyTimerRef.current);
+                  bridgeCopyTimerRef.current = setTimeout(() => setBridgeCopiedField(null), 2000);
+                } catch (_) {}
+              };
+
+              const bridgeTargets = [
+                {
+                  id: 'ytmusic',
+                  name: 'YouTube Music',
+                  ready: Boolean(platFlags.ytmusic || bridgeStatus?.pearConnected),
+                  detail: bridgeStatus?.pearConnected ? 'Pear Desktop API ready' : 'Open music.youtube.com tab',
+                },
+                {
+                  id: 'youtube',
+                  name: 'YouTube',
+                  ready: Boolean(platFlags.youtube),
+                  detail: 'Open youtube.com tab',
+                },
+                {
+                  id: 'spotify',
+                  name: 'Spotify Web',
+                  ready: Boolean(platFlags.spotify),
+                  detail: 'Open open.spotify.com tab',
+                },
+              ];
+
+              return (
+                <section
+                  id="bridge"
+                  ref={bridgeSectionRef}
+                  className={`settings-level1-card bridge-setup-deck ${bridgeSectionFocused ? 'is-highlight-pulse' : ''}`}
+                >
+                  <div className="card-top-header flex-between">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
+                      <div className="card-icon-badge bridge-badge">
+                        <Globe size={16} />
+                      </div>
+                      <div>
+                        <h3 className="card-title-text">Silent In-Tab Playback &amp; Live Queue Bridge</h3>
+                        <p className="card-desc-text">
+                          Play any upcoming queue track or saved favorite silently inside your existing browser tab or Pear Desktop without ever opening new tabs or stealing window focus.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className={`bridge-status-pill ${bridgeConnected ? 'connected' : 'disconnected'}`}>
+                      <span className="bridge-status-dot" />
+                      <span>
+                        {bridgeConnected
+                          ? `Bridge Connected${activeTabsList.length > 0 ? ` · ${activeTabsList.length} tab${activeTabsList.length > 1 ? 's' : ''}` : ''}`
+                          : 'Waiting for Bridge'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="bridge-targets-grid">
+                    {bridgeTargets.map((item) => (
+                      <div key={item.id} className={`bridge-target-chip ${item.ready ? 'is-ready' : ''}`}>
+                        <div className="bridge-target-head">
+                          <span className={`bridge-target-dot ${item.ready ? 'on' : 'off'}`} />
+                          <span className="bridge-target-name">{item.name}</span>
+                          <span className="bridge-target-state">{item.ready ? 'Live' : 'Idle'}</span>
+                        </div>
+                        <span className="bridge-target-sub">{item.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bridge-actions-row">
+                    <button
+                      type="button"
+                      className="bridge-action-btn primary"
+                      onClick={() => MediaService.openBridgeExtensionFolder()}
+                    >
+                      <FolderOpen size={13} />
+                      <span>Open Extension Folder</span>
+                    </button>
+
+                    {bridgeStatus?.extensionPath && (
+                      <button
+                        type="button"
+                        className="bridge-action-btn"
+                        onClick={() => copyBridgeText('path', bridgeStatus.extensionPath)}
+                        title={bridgeStatus.extensionPath}
+                      >
+                        {bridgeCopiedField === 'path' ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{bridgeCopiedField === 'path' ? 'Copied Path' : 'Copy Path'}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="bridge-action-btn"
+                      onClick={() => copyBridgeText('url', 'chrome://extensions')}
+                    >
+                      {bridgeCopiedField === 'url' ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{bridgeCopiedField === 'url' ? 'Copied URL' : 'Copy chrome://extensions'}</span>
+                    </button>
+                  </div>
+
+                  <ol className="bridge-install-steps">
+                    <li>
+                      Open <code>chrome://extensions</code> (or <code>edge://extensions</code>) and toggle <strong>Developer mode</strong> on.
+                    </li>
+                    <li>
+                      Click <strong>Load unpacked</strong> and choose the <code>browser-extension</code> folder opened above.
+                    </li>
+                    <li>
+                      Keep your music tab open or run Pear Desktop — Ksync syncs upcoming tracks and switches songs silently in 1 click.
+                    </li>
+                  </ol>
+                </section>
+              );
+            })()}
+
             {/* 6.1: Windows Audio Output Routing (CoreAudio) */}
             <section className="settings-level1-card endpoints-matrix-deck">
               <div className="matrix-header-row">
@@ -4373,7 +4582,9 @@ export default function SettingsApp() {
                     type="button"
                     className="ghost-pill-link"
                     onClick={() => {
-                      if (typeof window !== 'undefined') {
+                      if (window.electronAPI?.openExternalUrl) {
+                        window.electronAPI.openExternalUrl('https://github.com/kiru-studio/Ksync');
+                      } else if (typeof window !== 'undefined') {
                         window.open?.('https://github.com/kiru-studio/Ksync', '_blank');
                       }
                     }}
@@ -4583,7 +4794,9 @@ export default function SettingsApp() {
                   type="button"
                   className="ghost-pill-link"
                   onClick={() => {
-                    if (typeof window !== 'undefined') {
+                    if (window.electronAPI?.openExternalUrl) {
+                      window.electronAPI.openExternalUrl('https://github.com/kiru-studio/Ksync/releases');
+                    } else if (typeof window !== 'undefined') {
                       window.open?.('https://github.com/kiru-studio/Ksync/releases', '_blank');
                     }
                   }}

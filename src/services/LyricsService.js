@@ -35,7 +35,7 @@ function normalize(str) {
   if (!str) return '';
   return cleanString(str)
     .toLowerCase()
-    .replace(/[^a-z0-9]/gi, '')
+    .replace(/[^\p{L}\p{N}]/gu, '')
     .trim();
 }
 

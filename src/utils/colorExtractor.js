@@ -66,11 +66,13 @@ function toHex(n) {
 }
 
 function getDefaultAccent(fallbackHex = '#38bdf8') {
+  const hex = typeof fallbackHex === 'string' && fallbackHex.trim() ? fallbackHex.trim() : '#38bdf8';
+  const rgb = hexToRgb(hex);
   return {
-    hex: fallbackHex,
-    rgb: '56, 189, 248',
-    soft: 'rgba(56, 189, 248, 0.16)',
-    glow: 'rgba(56, 189, 248, 0.40)',
+    hex,
+    rgb,
+    soft: `rgba(${rgb}, 0.16)`,
+    glow: `rgba(${rgb}, 0.40)`,
   };
 }
 

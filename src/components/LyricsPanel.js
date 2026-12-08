@@ -126,6 +126,7 @@ const LyricsPanel = ({
   const calcVolumeFromEvent = useCallback((e) => {
     if (!trackRef.current) return displayVolume;
     const rect = trackRef.current.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return displayVolume;
     const clickX = Math.max(0, Math.min(e.clientX - rect.left, rect.width));
     const percentage = clickX / rect.width;
     return Math.round(percentage * 100);
@@ -211,10 +212,12 @@ const LyricsPanel = ({
   const handleKeyDown = (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       const newVol = Math.min(100, displayVolume + 5);
       dispatchVolumeChange(newVol, true);
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       const newVol = Math.max(0, displayVolume - 5);
       dispatchVolumeChange(newVol, true);
     }

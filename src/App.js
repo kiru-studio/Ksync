@@ -10,7 +10,7 @@ import MarqueeText from './components/MarqueeText';
 import SquareDynamicIsland from './components/SquareDynamicIsland';
 import ErrorBoundary from './components/ErrorBoundary';
 import { useSettings } from './context/SettingsContext';
-import { getPlatformSearchUrl } from './utils/platforms';
+import { DEFAULT_ALBUM_ART, isTrackMatch } from './utils/platforms';
 
 function App() {
   const { settings, setDockHeight, setSidebarWidth, updateSettings } = useSettings();
@@ -99,30 +99,36 @@ function App() {
       if (window.electronAPI && window.electronAPI.wakeFromDeepSleep) {
         window.electronAPI.wakeFromDeepSleep();
       }
-      updatePlayerState();
+      if (updatePlayerStateRef.current) {
+        updatePlayerStateRef.current();
+      }
     }
   };
 
   // Listen for IPC deep sleep events from Electron
   useEffect(() => {
     if (window.electronAPI && window.electronAPI.onDeepSleepMode) {
-      window.electronAPI.onDeepSleepMode(({ isSleeping }) => {
+      const unsub = window.electronAPI.onDeepSleepMode(({ isSleeping }) => {
         setIsDeepSleep(!!isSleeping);
       });
+      return () => {
+        if (typeof unsub === 'function') unsub();
+      };
     }
   }, []);
 
-  // 3-Minute Idle Timer when playback is paused
+  // 3-Minute Idle Timer when playback is paused (restarts after wakeFromDeepSleep)
   useEffect(() => {
     if (isPlaying) {
       if (isDeepSleepRef.current) wakeUpFromDeepSleep();
       return;
     }
+    if (isDeepSleep) return;
     const timer = setTimeout(() => {
       setIsDeepSleep(true);
     }, 3 * 60 * 1000);
     return () => clearTimeout(timer);
-  }, [isPlaying]);
+  }, [isPlaying, isDeepSleep]);
 
   // Wake on user interaction
   useEffect(() => {
@@ -139,7 +145,9 @@ function App() {
     };
   }, []);
 
-  // Dock Quick Hotkeys: Space, Arrows, M
+  const hotkeyHandlersRef = useRef({});
+
+  // Dock Quick Hotkeys: Space, Arrows, M (registered once using latest handlers/state ref)
   useEffect(() => {
     const handleDockQuickHotkeys = (e) => {
       // Don't intercept if user is typing in an input or textarea
@@ -147,6 +155,7 @@ function App() {
         e.target &&
         (e.target.tagName === 'INPUT' ||
           e.target.tagName === 'TEXTAREA' ||
+          e.target.tagName === 'SELECT' ||
           e.target.isContentEditable)
       ) {
         return;
@@ -159,67 +168,83 @@ function App() {
 
       if (!isFocusedOrHovered) return;
 
-      // Space: Play / Pause
+      const cur = hotkeyHandlersRef.current;
+
+      // Space: Play / Pause (let focused buttons/cards handle Space themselves)
       if (e.code === 'Space' || e.key === ' ') {
+        if (e.target?.closest && e.target.closest('button, [role="button"], a')) {
+          return;
+        }
         e.preventDefault();
-        handlePlayPause();
+        cur.handlePlayPause?.();
+        return;
+      }
+
+      // Let interactive sliders and scrollable queue lists handle their own arrow keys
+      if (
+        e.target?.closest &&
+        e.target.closest('[role="slider"], .queue-cards-area, .sidebar-queue-scroll-area')
+      ) {
         return;
       }
 
       // Left Arrow: Seek -5s
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        const targetSeek = Math.max(0, (progress || 0) - 5);
-        handleProgressChange(targetSeek);
+        const targetSeek = Math.max(0, (cur.progress || 0) - 5);
+        cur.handleProgressChange?.(targetSeek);
         return;
       }
 
       // Right Arrow: Seek +5s
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        const targetSeek = Math.min(duration || 0, (progress || 0) + 5);
-        handleProgressChange(targetSeek);
+        const targetSeek = cur.duration > 0
+          ? Math.min(cur.duration, (cur.progress || 0) + 5)
+          : (cur.progress || 0) + 5;
+        cur.handleProgressChange?.(targetSeek);
         return;
       }
 
-      // Up Arrow: Volume +5%
+      // Up Arrow: System Volume +5%
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        const curVol = typeof systemVolume === 'number' ? systemVolume : (volume || 50);
+        const curVol = typeof cur.systemVolume === 'number' ? cur.systemVolume : 50;
         const nextVol = Math.min(100, curVol + 5);
-        handleSystemVolumeChange(nextVol);
-        handleVolumeChange(nextVol);
+        cur.handleSystemVolumeChange?.(nextVol);
         return;
       }
 
-      // Down Arrow: Volume -5%
+      // Down Arrow: System Volume -5%
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        const curVol = typeof systemVolume === 'number' ? systemVolume : (volume || 50);
+        const curVol = typeof cur.systemVolume === 'number' ? cur.systemVolume : 50;
         const nextVol = Math.max(0, curVol - 5);
-        handleSystemVolumeChange(nextVol);
-        handleVolumeChange(nextVol);
+        cur.handleSystemVolumeChange?.(nextVol);
         return;
       }
 
       // M / m: Mute / Unmute
       if (e.key === 'm' || e.key === 'M') {
         e.preventDefault();
-        handleSystemMuteToggle(!systemMuted);
+        cur.handleSystemMuteToggle?.(!cur.systemMuted);
         return;
       }
     };
 
     window.addEventListener('keydown', handleDockQuickHotkeys);
     return () => window.removeEventListener('keydown', handleDockQuickHotkeys);
-  }, [isPlaying, progress, duration, systemVolume, volume, systemMuted]);
+  }, []);
 
   // Listen for compact Dynamic Island mode toggle (Ctrl+Shift+M)
   useEffect(() => {
     if (window.electronAPI && window.electronAPI.onCompactModeChanged) {
-      window.electronAPI.onCompactModeChanged(({ isCompact }) => {
+      const unsub = window.electronAPI.onCompactModeChanged(({ isCompact }) => {
         setIsCompactMode(!!isCompact);
       });
+      return () => {
+        if (typeof unsub === 'function') unsub();
+      };
     }
   }, []);
 
@@ -254,6 +279,14 @@ function App() {
   const [currentLyricIndex, setCurrentLyricIndex] = useState(0);
   const [lyricsOffsetMs, setLyricsOffsetMs] = useState(0);
   const [playbackBackend, setPlaybackBackend] = useState('smtc');
+  const [bridgeStatus, setBridgeStatus] = useState({
+    connected: false,
+    extensionConnected: false,
+    pearConnected: false,
+    platforms: { ytmusic: false, youtube: false, spotify: false },
+    activeTabs: [],
+  });
+  const bridgeSigRef = useRef('');
 
   const volumeRef = useRef(volume);
   useEffect(() => {
@@ -262,7 +295,26 @@ function App() {
 
   const tickRef = useRef(null);
   const lastTrackIdRef = useRef(null);
+  const lastPeekTrackRef = useRef({ key: null, art: null });
+  const currentTrackRef = useRef(currentTrack);
+  const queueRef = useRef(queue);
+  const lyricsOffsetMsRef = useRef(lyricsOffsetMs);
+  const updatePlayerStateRef = useRef(null);
+  const updateQueueRef = useRef(null);
+  const updateDevicesRef = useRef(null);
   const baseProgressSecRef = useRef(0);
+
+  useEffect(() => {
+    currentTrackRef.current = currentTrack;
+  }, [currentTrack]);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
+
+  useEffect(() => {
+    lyricsOffsetMsRef.current = lyricsOffsetMs;
+  }, [lyricsOffsetMs]);
   const baseTimestampMsRef = useRef(Date.now());
   const isPlayingRef = useRef(false);
   const lastValidTrackRef = useRef(null);
@@ -314,6 +366,7 @@ function App() {
 
   // Sample vibrant accent color from current album artwork & sync dynamic lyrics
   useEffect(() => {
+    let active = true;
     const isArtworkReactive =
       (settings.theming?.backdropStyle === 'artwork' ||
       settings.theming?.preset === 'artwork') &&
@@ -325,25 +378,27 @@ function App() {
 
     if (isArtworkReactive && currentTrack?.albumArt) {
       extractVibrantColor(currentTrack.albumArt, settings.theming?.accentColor || '#38bdf8').then((accent) => {
-        if (accent) {
-          document.documentElement.style.setProperty('--accent', accent.hex);
-          document.documentElement.style.setProperty('--accent-rgb', accent.rgb);
-          document.documentElement.style.setProperty('--accent-soft', accent.soft);
-          document.documentElement.style.setProperty('--accent-glow', accent.glow);
-          try {
-            localStorage.setItem('ksync_last_accent', JSON.stringify(accent));
-            window.dispatchEvent(new CustomEvent('ksync:accent-changed', { detail: accent }));
-          } catch (_) {}
-          if (isDynamicLyrics) {
-            document.documentElement.style.setProperty('--dock-lyrics-active', accent.hex);
-            document.documentElement.style.setProperty('--dock-lyrics-active-glow', accent.glow);
-          } else {
-            const fixedLyrics = settings.theming?.lyricsActiveColor || '#1db954';
-            document.documentElement.style.setProperty('--dock-lyrics-active', fixedLyrics);
-            document.documentElement.style.setProperty('--dock-lyrics-active-glow', settings.theming?.lyricsGlowColor || fixedLyrics);
-          }
-          document.documentElement.style.setProperty('--progress-color', accent.hex);
+        if (!active || !accent) return;
+        document.documentElement.style.setProperty('--accent', accent.hex);
+        document.documentElement.style.setProperty('--accent-rgb', accent.rgb);
+        document.documentElement.style.setProperty('--accent-soft', accent.soft);
+        document.documentElement.style.setProperty('--accent-glow', accent.glow);
+        try {
+          localStorage.setItem('ksync_last_accent', JSON.stringify(accent));
+          window.dispatchEvent(new CustomEvent('ksync:accent-changed', { detail: accent }));
+        } catch (_) {}
+        if (window.electronAPI?.saveExtractedAccent) {
+          window.electronAPI.saveExtractedAccent(accent);
         }
+        if (isDynamicLyrics) {
+          document.documentElement.style.setProperty('--dock-lyrics-active', accent.hex);
+          document.documentElement.style.setProperty('--dock-lyrics-active-glow', accent.glow);
+        } else {
+          const fixedLyrics = settings.theming?.lyricsActiveColor || '#1db954';
+          document.documentElement.style.setProperty('--dock-lyrics-active', fixedLyrics);
+          document.documentElement.style.setProperty('--dock-lyrics-active-glow', settings.theming?.lyricsGlowColor || fixedLyrics);
+        }
+        document.documentElement.style.setProperty('--progress-color', accent.hex);
       });
     } else {
       if (settings.theming?.accentColor) {
@@ -351,14 +406,18 @@ function App() {
         const rgb = hexToRgb(hex);
         const soft = `${hex}26`;
         const glow = `${hex}59`;
+        const accentObj = { hex, rgb, soft, glow };
         document.documentElement.style.setProperty('--accent', hex);
         document.documentElement.style.setProperty('--accent-rgb', rgb);
         document.documentElement.style.setProperty('--accent-soft', soft);
         document.documentElement.style.setProperty('--accent-glow', glow);
         try {
-          localStorage.setItem('ksync_last_accent', JSON.stringify({ hex, rgb, soft, glow }));
-          window.dispatchEvent(new CustomEvent('ksync:accent-changed', { detail: { hex, rgb, soft, glow } }));
+          localStorage.setItem('ksync_last_accent', JSON.stringify(accentObj));
+          window.dispatchEvent(new CustomEvent('ksync:accent-changed', { detail: accentObj }));
         } catch (_) {}
+        if (window.electronAPI?.saveExtractedAccent) {
+          window.electronAPI.saveExtractedAccent(accentObj);
+        }
       }
       const lyricsColor = isDynamicLyrics
         ? 'var(--accent)'
@@ -370,6 +429,10 @@ function App() {
         document.documentElement.style.setProperty('--progress-color', settings.theming.progressColor);
       }
     }
+
+    return () => {
+      active = false;
+    };
   }, [
     currentTrack?.albumArt,
     settings.theming?.backdropStyle,
@@ -485,37 +548,61 @@ function App() {
       })
     );
 
+    // Query and subscribe to Local Playback Bridge (Chrome/Edge extension + Pear Desktop)
+    const applyBridgeStatus = (status) => {
+      if (!status || typeof status !== 'object') return;
+      setBridgeStatus(status);
+      const platforms = status.platforms || {};
+      const sig = [
+        !!status.connected,
+        !!status.extensionConnected,
+        !!status.pearConnected,
+        !!platforms.ytmusic,
+        !!platforms.youtube,
+        !!platforms.spotify,
+        Array.isArray(status.activeTabs) ? status.activeTabs.length : 0,
+      ].join('|');
+      if (bridgeSigRef.current && bridgeSigRef.current !== sig && updateQueueRef.current) {
+        updateQueueRef.current(true);
+      }
+      bridgeSigRef.current = sig;
+    };
+
+    MediaService.getBridgeStatus().then(applyBridgeStatus).catch(() => {});
+    cleanups.push(MediaService.onBridgeStatusChanged(applyBridgeStatus));
+
     // Immediate push updates for SMTC
-    MediaService.onStateChange(() => {
-      updatePlayerState();
+    const unsubSmtc = MediaService.onStateChange(() => {
+      if (updatePlayerStateRef.current) updatePlayerStateRef.current();
     });
+    if (typeof unsubSmtc === 'function') cleanups.push(unsubSmtc);
 
     // Adaptive polling strategy
     const startPolling = () => {
       const pollPlayer = () => {
-        updatePlayerState();
+        if (updatePlayerStateRef.current) updatePlayerStateRef.current();
         const nextInterval = isPlayingRef.current ? 1500 : 3000;
         playerPollIntervalRef.current = setTimeout(pollPlayer, nextInterval);
       };
       pollPlayer();
 
       const pollQueue = () => {
-        updateQueue();
+        if (updateQueueRef.current) updateQueueRef.current();
         queuePollIntervalRef.current = setTimeout(pollQueue, 10000);
       };
-      setTimeout(pollQueue, 2000);
+      queuePollIntervalRef.current = setTimeout(pollQueue, 2000);
 
       const pollDevices = () => {
-        updateDevices();
+        if (updateDevicesRef.current) updateDevicesRef.current();
         devicesPollIntervalRef.current = setTimeout(pollDevices, 15000);
       };
-      setTimeout(pollDevices, 3000);
+      devicesPollIntervalRef.current = setTimeout(pollDevices, 3000);
     };
 
     startPolling();
 
     const handleOnline = () => {
-      updatePlayerState();
+      if (updatePlayerStateRef.current) updatePlayerStateRef.current();
     };
     window.addEventListener('online', handleOnline);
 
@@ -547,25 +634,33 @@ function App() {
     };
 
     const handleWheel = (e) => {
-      // Do not auto-hide the dock if user is scrolling queue, lyrics or settings
+      // Do not adjust volume or auto-hide while scrolling queue, lyrics, menus, or volume controls
       if (
         e.target &&
         e.target.closest &&
         (e.target.closest('.queue-panel-compact') ||
           e.target.closest('.lyrics-panel-compact') ||
-          e.target.closest('.settings-drawer'))
+          e.target.closest('.settings-drawer') ||
+          e.target.closest('.sidebar-middle-lyrics-zone') ||
+          e.target.closest('.sidebar-next-song-card') ||
+          e.target.closest('.sidebar-queue-scroll-area') ||
+          e.target.closest('.sidebar-global-vol-container') ||
+          e.target.closest('.volume-compact-wrap') ||
+          e.target.closest('.sidebar-volume-wrap') ||
+          e.target.closest('.audio-device-dropdown') ||
+          e.target.closest('.device-dropdown') ||
+          e.target.closest('.sidebar-device-dropdown'))
       ) {
         return;
       }
 
-      // Mouse wheel volume adjustment
+      // Mouse wheel volume adjustment (or scroll-down-to-hide when wheel volume is disabled)
       if (settings.behavior?.mouseWheelVolume !== false) {
         const step = e.deltaY < 0 ? 3 : -3;
-        const nextVol = Math.min(Math.max((volumeRef.current ?? 50) + step, 0), 100);
+        const baseVol = typeof volumeRef.current === 'number' ? volumeRef.current : 50;
+        const nextVol = Math.min(Math.max(baseVol + step, 0), 100);
         handleVolumeChange(nextVol);
-      }
-
-      if (e.deltaY > 20 && window.electronAPI && window.electronAPI.scrollHide && !settings.position?.pinned) {
+      } else if (e.deltaY > 20 && window.electronAPI && window.electronAPI.scrollHide && !settings.position?.pinned) {
         window.electronAPI.scrollHide();
       }
     };
@@ -627,16 +722,25 @@ function App() {
       }
 
       if (!lastValidTrackRef.current || timeSinceNull >= NULL_GRACE_PERIOD_MS) {
+        lastValidTrackRef.current = null;
+        lastTrackIdRef.current = null;
+        lastPeekTrackRef.current = { key: null, art: null };
         setCurrentTrack(null);
         setIsPlaying(false);
         isPlayingRef.current = false;
         setProgress(0);
         setDuration(0);
+        setLyrics([]);
+        setLyricsProvider(null);
       }
     }
 
     // Smooth lyrics & queue refresh on track transition
     const newTrackId = trackData?.id || trackData?.trackId || trackData?.track?.id || (trackData?.title ? `${trackData.title}-${trackData.artist}` : null);
+    const peekKey = trackData?.title
+      ? `${String(trackData.title).trim().toLowerCase()}:::${String(trackData.artist || '').trim().toLowerCase()}`
+      : null;
+
     if (newTrackId && newTrackId !== lastTrackIdRef.current) {
       const isFirstLoad = lastTrackIdRef.current === null;
       lastTrackIdRef.current = newTrackId;
@@ -647,8 +751,42 @@ function App() {
 
       updateQueue(true);
 
-      // Trigger Dynamic Island "Peek-on-Track-Change" when dock is auto-hidden
-      if (!isFirstLoad && window.electronAPI && window.electronAPI.triggerTrackPeek && trackData?.title) {
+      // Trigger Dynamic Island "Peek-on-Track-Change" when track (title+artist) actually changed
+      if (peekKey && peekKey !== lastPeekTrackRef.current.key) {
+        lastPeekTrackRef.current = { key: peekKey, art: trackData.albumArt || null };
+        if (!isFirstLoad && window.electronAPI && window.electronAPI.triggerTrackPeek && trackData?.title) {
+          window.electronAPI.triggerTrackPeek({
+            title: trackData.title,
+            artist: trackData.artist,
+            album: trackData.album,
+            albumArt: trackData.albumArt,
+            isPlaying: !!trackData.isPlaying,
+            durationMs: trackData.durationMs,
+            platform: trackData.platform,
+            appName: trackData.appName,
+          });
+        }
+      }
+
+      MediaService.getLyrics(newTrackId, trackData).then((res) => {
+        if (lastTrackIdRef.current !== newTrackId) return;
+        if (res && res.lines && res.lines.length) {
+          setLyrics(res.lines);
+          setLyricsProvider(res.provider);
+          updateCurrentLyric(baseProgressSecRef.current || 0, res.lines);
+        }
+      }).catch((err) => {
+        console.error('[App] Lyrics fetch error:', err);
+      });
+    } else if (
+      peekKey &&
+      peekKey === lastPeekTrackRef.current.key &&
+      !lastPeekTrackRef.current.art &&
+      trackData?.albumArt
+    ) {
+      // Late artwork arrival for the same track: patch open peek cleanly without flickering
+      lastPeekTrackRef.current = { key: peekKey, art: trackData.albumArt };
+      if (window.electronAPI && window.electronAPI.triggerTrackPeek) {
         window.electronAPI.triggerTrackPeek({
           title: trackData.title,
           artist: trackData.artist,
@@ -658,18 +796,9 @@ function App() {
           durationMs: trackData.durationMs,
           platform: trackData.platform,
           appName: trackData.appName,
+          isArtPatch: true,
         });
       }
-
-      MediaService.getLyrics(newTrackId, trackData).then((res) => {
-        if (res && res.lines && res.lines.length) {
-          setLyrics(res.lines);
-          setLyricsProvider(res.provider);
-          updateCurrentLyric(baseProgressSecRef.current || 0, res.lines);
-        }
-      }).catch((err) => {
-        console.error('[App] Lyrics fetch error:', err);
-      });
     }
   };
 
@@ -679,7 +808,7 @@ function App() {
     lastQueueFetchRef.current = now;
 
     try {
-      const activeTrack = lastValidTrackRef.current || currentTrack;
+      const activeTrack = lastValidTrackRef.current || currentTrackRef.current;
       const queueData = await MediaService.getQueue(activeTrack);
       if (queueData && Array.isArray(queueData.items)) {
         const raw = queueData.items;
@@ -708,10 +837,15 @@ function App() {
     } catch (_) {}
   };
 
+  updatePlayerStateRef.current = updatePlayerState;
+  updateQueueRef.current = updateQueue;
+  updateDevicesRef.current = updateDevices;
+
   const updateCurrentLyric = (currentTime, lyricsArray) => {
     if (!lyricsArray || lyricsArray.length === 0) return;
 
-    const offsetSec = Math.abs(lyricsOffsetMs) > 100 ? lyricsOffsetMs / 1000 : lyricsOffsetMs;
+    const rawOffset = lyricsOffsetMsRef.current || 0;
+    const offsetSec = Math.abs(rawOffset) > 100 ? rawOffset / 1000 : rawOffset;
     const t = Math.max(0, currentTime + offsetSec);
 
     let idx = -1;
@@ -735,7 +869,8 @@ function App() {
     if (isPlaying) {
       tickRef.current = setInterval(() => {
         const elapsedSec = (Date.now() - baseTimestampMsRef.current) / 1000;
-        const computed = Math.min((baseProgressSecRef.current || 0) + elapsedSec, duration || 0);
+        const rawComputed = (baseProgressSecRef.current || 0) + elapsedSec;
+        const computed = duration > 0 ? Math.min(rawComputed, duration) : rawComputed;
         setProgress(computed);
         if (lyrics && lyrics.length) {
           updateCurrentLyric(computed, lyrics);
@@ -777,13 +912,14 @@ function App() {
   };
 
   const handleVolumeChange = async (newVolume) => {
+    if (typeof newVolume !== 'number' || Number.isNaN(newVolume)) return;
+    const clamped = Math.max(0, Math.min(100, Math.round(newVolume)));
     lastUserSpotifyVolumeTimeRef.current = Date.now();
-    if (typeof newVolume === 'number') {
-      setVolume(newVolume);
-      try { localStorage.setItem('ksync_last_volume', String(newVolume)); } catch (_) {}
-    }
+    volumeRef.current = clamped;
+    setVolume(clamped);
+    try { localStorage.setItem('ksync_last_volume', String(clamped)); } catch (_) {}
     try {
-      await MediaService.setVolume(newVolume);
+      await MediaService.setVolume(clamped);
     } catch (error) {
       console.error('Error changing volume:', error);
     }
@@ -805,7 +941,9 @@ function App() {
   };
 
   const handleSystemMuteToggle = async (muted) => {
-    updateSystemVolumeState(undefined, muted);
+    lastUserSystemVolumeTimeRef.current = Date.now();
+    setSystemMuted(!!muted);
+    try { localStorage.setItem('ksync_last_system_muted', String(!!muted)); } catch (_) {}
     if (window.electronAPI && window.electronAPI.setSystemMute) {
       try {
         await window.electronAPI.setSystemMute(muted);
@@ -817,11 +955,28 @@ function App() {
 
   const handleProgressChange = async (newProgress) => {
     try {
-      await MediaService.seek(newProgress);
-      setProgress(newProgress);
+      const clamped = Math.max(0, duration > 0 ? Math.min(newProgress, duration) : newProgress);
+      baseProgressSecRef.current = clamped;
+      baseTimestampMsRef.current = Date.now();
+      setProgress(clamped);
+      if (lyricsRef.current && lyricsRef.current.length) {
+        updateCurrentLyric(clamped, lyricsRef.current);
+      }
+      await MediaService.seek(clamped);
     } catch (error) {
       console.error('Error seeking:', error);
     }
+  };
+
+  hotkeyHandlersRef.current = {
+    progress,
+    duration,
+    systemVolume,
+    systemMuted,
+    handlePlayPause,
+    handleProgressChange,
+    handleSystemVolumeChange,
+    handleSystemMuteToggle,
   };
 
   const handleShuffle = async (state) => {
@@ -862,30 +1017,85 @@ function App() {
     }
   };
 
-  const handlePlayQueueTrack = async (uri, queueOffset, track) => {
-    if (queueOffset === 0) {
-      if (window.electronAPI && window.electronAPI.smtcSeek) {
-        await window.electronAPI.smtcSeek(0);
-      }
-      await MediaService.play();
-      return;
-    }
+  const handleSetupBridge = () => {
+    MediaService.openSettingsTab('platforms', 'bridge');
+  };
 
-    const activePlatform = (currentTrack?.platform || track?.platform || 'spotify').toLowerCase();
-    if (window.electronAPI?.openExternalUrl) {
-      if ((activePlatform === 'local' || activePlatform === 'browser') && track?.sourceUrl) {
-        window.electronAPI.openExternalUrl(track.sourceUrl);
-        return;
+  const handlePlayQueueTrack = async (uri, queueOffset, track) => {
+    try {
+      if (queueOffset === 0 || track?.isCurrent || isTrackMatch(track, currentTrackRef.current)) {
+        if (window.electronAPI && window.electronAPI.smtcSeek) {
+          await window.electronAPI.smtcSeek(0);
+        } else {
+          await MediaService.seek(0);
+        }
+        await MediaService.play();
+        return { ok: true, method: 'smtc-restart' };
       }
-      if (track?.title) {
-        window.electronAPI.openExternalUrl(getPlatformSearchUrl(activePlatform, track.title, track.artist));
-        return;
+
+      // If a clicked Favorite matches a track in current session history, resolve its session offset
+      let effectiveOffset = queueOffset;
+      let effectiveTrack = track;
+      if (!track?.isHistory) {
+        const items = Array.isArray(queueRef.current?.items) ? queueRef.current.items : [];
+        if (items.length > 0 && track?.title) {
+          const curIdx = items.findIndex((t) => !!t.isCurrent || isTrackMatch(t, currentTrackRef.current));
+          const targetIdx = items.findIndex((t) => isTrackMatch(t, track));
+          if (targetIdx !== -1 && items[targetIdx]?.isHistory && curIdx !== -1) {
+            const diff = targetIdx - curIdx;
+            if (diff === 0) {
+              await MediaService.seek(0);
+              await MediaService.play();
+              return { ok: true, method: 'smtc-restart' };
+            }
+            effectiveOffset = diff;
+            effectiveTrack = { ...track, isHistory: true };
+          }
+        }
       }
-      if (track?.sourceUrl) {
-        window.electronAPI.openExternalUrl(track.sourceUrl);
+
+      // Route through backend mediaPlayTrack (handles bridged in-tab play + SMTC history steps; never opens tabs)
+      const result = await MediaService.playTrack({
+        uri: uri || track?.uri || track?.sourceUrl || '',
+        queueOffset: effectiveOffset,
+        track: effectiveTrack,
+        contextUri: currentTrackRef.current?.contextUri || null,
+      });
+
+      if (result?.ok) {
+        setTimeout(() => {
+          if (updateQueueRef.current) updateQueueRef.current(true);
+        }, 700);
+        return result;
       }
+
+      // Fallback only when mediaPlayTrack IPC is unavailable and track is in local SMTC history
+      if (result?.reason === 'unavailable' && effectiveTrack?.isHistory) {
+        const offsetNum = Math.trunc(Number(effectiveOffset) || 0);
+        const steps = Math.abs(offsetNum);
+        if (steps > 0) {
+          if (offsetNum < 0) {
+            await MediaService.skipPrevN(steps);
+          } else {
+            await MediaService.skipN(steps);
+          }
+          return { ok: true, method: 'smtc-history' };
+        }
+      }
+
+      return result || { ok: false, needsBridge: true };
+    } catch (err) {
+      console.error('[App] handlePlayQueueTrack error:', err);
+      return { ok: false, reason: err?.message || 'error' };
     }
   };
+
+  const activeWindowDragCleanupRef = useRef(null);
+  useEffect(() => {
+    return () => {
+      if (activeWindowDragCleanupRef.current) activeWindowDragCleanupRef.current();
+    };
+  }, []);
 
   // Interactive bottom-edge drag resize handle (Top Mode) - Only available when Settings is open
   const handleResizeMouseDown = (e) => {
@@ -911,17 +1121,24 @@ function App() {
       }
     };
 
-    const handleMouseUp = () => {
+    const cleanup = () => {
       isDraggingResizeRef.current = false;
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      activeWindowDragCleanupRef.current = null;
+    };
+
+    const handleMouseUp = () => {
+      cleanup();
       if (setDockHeight) {
         setDockHeight(latestHeight);
       }
     };
 
+    if (activeWindowDragCleanupRef.current) activeWindowDragCleanupRef.current();
+    activeWindowDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
   };
@@ -962,17 +1179,24 @@ function App() {
       }
     };
 
-    const handleMouseUp = () => {
+    const cleanup = () => {
       isDraggingResizeRef.current = false;
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      activeWindowDragCleanupRef.current = null;
+    };
+
+    const handleMouseUp = () => {
+      cleanup();
       if (setSidebarWidth) {
         setSidebarWidth(latestWidth);
       }
     };
 
+    if (activeWindowDragCleanupRef.current) activeWindowDragCleanupRef.current();
+    activeWindowDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
   };
@@ -1073,7 +1297,7 @@ function App() {
       setLiveRatios(updated);
     };
 
-    const handleMouseUp = () => {
+    const cleanup = () => {
       isDraggingDividerRef.current = false;
       activeDividerIdxRef.current = null;
       setActiveDividerIdx(null);
@@ -1081,6 +1305,11 @@ function App() {
       document.body.style.userSelect = '';
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      activeWindowDragCleanupRef.current = null;
+    };
+
+    const handleMouseUp = () => {
+      cleanup();
 
       if (latestRatios) {
         if (isTop) {
@@ -1099,6 +1328,8 @@ function App() {
       }
     };
 
+    if (activeWindowDragCleanupRef.current) activeWindowDragCleanupRef.current();
+    activeWindowDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
   };
@@ -1227,8 +1458,10 @@ function App() {
                 favorites={favorites}
                 currentTrack={currentTrack}
                 isPlaying={isPlaying}
+                bridgeStatus={bridgeStatus}
                 onPlayTrack={handlePlayQueueTrack}
                 onToggleFavorite={handleToggleFavorite}
+                onSetupBridge={handleSetupBridge}
               />
             </ErrorBoundary>
           </div>
@@ -1244,9 +1477,12 @@ function App() {
       <div className="dynamic-island-capsule">
         <div className="capsule-art-wrap">
           <img
-            src={currentTrack?.albumArt || '/default-album-art.png'}
+            src={currentTrack?.albumArt || DEFAULT_ALBUM_ART}
             alt=""
             className="capsule-art-img"
+            onError={(e) => {
+              e.currentTarget.src = DEFAULT_ALBUM_ART;
+            }}
           />
           {isPlaying && <span className="capsule-dot-live" />}
         </div>
@@ -1340,6 +1576,7 @@ function App() {
             queue={queue}
             favorites={favorites}
             settings={settings}
+            bridgeStatus={bridgeStatus}
             onPlayPause={handlePlayPause}
             onSkip={handleSkip}
             onVolumeChange={handleVolumeChange}
@@ -1354,6 +1591,7 @@ function App() {
             onSeek={handleProgressChange}
             onPlayTrack={handlePlayQueueTrack}
             onToggleFavorite={handleToggleFavorite}
+            onSetupBridge={handleSetupBridge}
             onHideDock={() => {
               if (typeof window !== 'undefined' && window.electronAPI?.scrollHide) {
                 window.electronAPI.scrollHide();
@@ -1376,12 +1614,14 @@ function App() {
               lyrics={lyrics}
               currentLyricIndex={currentLyricIndex}
               queue={queue}
+              bridgeStatus={bridgeStatus}
               onPlayPause={handlePlayPause}
               onSkip={handleSkip}
               onSeek={handleProgressChange}
               onShuffle={handleShuffle}
               onRepeat={handleRepeat}
               onPlayTrack={handlePlayQueueTrack}
+              onSetupBridge={handleSetupBridge}
               onVolumeChange={handleVolumeChange}
               onSystemVolumeChange={handleSystemVolumeChange}
               onSystemMuteToggle={handleSystemMuteToggle}

@@ -2,8 +2,6 @@ import React from 'react';
 import AudioPlayer from './ui/audio-player';
 import { getPlatformMeta } from '../utils/platforms';
 
-const FALLBACK_ARTWORK = 'https://images.unsplash.com/photo-1614613535308-eb5fbd3d2c17?w=300&auto=format&fit=crop&q=80';
-
 export default function SquareDynamicIsland({
   currentTrack,
   isPlaying,
@@ -18,6 +16,7 @@ export default function SquareDynamicIsland({
   lyrics = [],
   currentLyricIndex = -1,
   queue = [],
+  bridgeStatus = null,
   onPlayPause,
   onSkip,
   onSeek,
@@ -28,8 +27,9 @@ export default function SquareDynamicIsland({
   onSystemVolumeChange,
   onSystemMuteToggle,
   onOpenSettings,
+  onSetupBridge,
 }) {
-  const albumArt = currentTrack?.albumArt || FALLBACK_ARTWORK;
+  const albumArt = currentTrack?.albumArt || undefined;
   const queueItems = Array.isArray(queue) ? queue : queue?.items || [];
   const platformMeta = getPlatformMeta(currentTrack?.platform, currentTrack?.appName);
 
@@ -47,7 +47,7 @@ export default function SquareDynamicIsland({
         title={currentTrack?.title || 'No Track Playing'}
         subtitle={currentTrack?.artist || (currentTrack?.album ? `${currentTrack.album}` : `${platformMeta.displayName} / SMTC`)}
         currentTime={progress || 0}
-        duration={duration || 180}
+        duration={duration || 0}
         isPlaying={isPlaying}
         volume={volume}
         systemVolume={systemVolume}
@@ -62,6 +62,8 @@ export default function SquareDynamicIsland({
         lyrics={lyrics}
         currentLyricIndex={currentLyricIndex}
         queue={queueItems}
+        currentTrack={currentTrack}
+        bridgeStatus={bridgeStatus}
         onChange={(sec) => onSeek && onSeek(sec)}
         onToggle={onPlayPause}
         onPrevious={() => onSkip && onSkip('previous')}
@@ -69,6 +71,7 @@ export default function SquareDynamicIsland({
         onShuffle={() => onShuffle && onShuffle(!shuffleState)}
         onRepeat={handleToggleRepeat}
         onPlayTrack={onPlayTrack}
+        onSetupBridge={onSetupBridge}
         onVolumeChange={onVolumeChange}
         onSystemVolumeChange={onSystemVolumeChange}
         onSystemMuteToggle={onSystemMuteToggle}

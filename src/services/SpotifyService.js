@@ -13,7 +13,7 @@ const MediaService = {
   isInitialized: false,
 
   onStateChange(cb) {
-    SMTCService.onStateChange(cb);
+    return SMTCService.onStateChange(cb);
   },
 
   async init() {
@@ -208,6 +208,64 @@ const MediaService = {
       return api.onFavoritesChanged(callback);
     }
     return () => {};
+  },
+
+  async playTrack(payload = {}) {
+    if (!api || !api.mediaPlayTrack) {
+      return { ok: false, needsBridge: false, reason: 'unavailable' };
+    }
+    try {
+      const res = await api.mediaPlayTrack(payload);
+      return res || { ok: false, needsBridge: false };
+    } catch (err) {
+      console.warn('[MediaService] playTrack error:', err);
+      return { ok: false, needsBridge: false, reason: err?.message || 'error' };
+    }
+  },
+
+  async getBridgeStatus() {
+    const fallback = {
+      connected: false,
+      extensionConnected: false,
+      pearConnected: false,
+      platforms: { ytmusic: false, youtube: false, spotify: false },
+      activeTabs: [],
+    };
+    if (!api || !api.getBridgeStatus) return fallback;
+    try {
+      const status = await api.getBridgeStatus();
+      return status || fallback;
+    } catch (err) {
+      console.warn('[MediaService] getBridgeStatus error:', err);
+      return fallback;
+    }
+  },
+
+  onBridgeStatusChanged(callback) {
+    if (api && api.onBridgeStatusChanged) {
+      return api.onBridgeStatusChanged(callback);
+    }
+    return () => {};
+  },
+
+  async openBridgeExtensionFolder() {
+    if (!api || !api.openBridgeExtensionFolder) return { ok: false };
+    try {
+      return (await api.openBridgeExtensionFolder()) || { ok: true };
+    } catch (err) {
+      console.warn('[MediaService] openBridgeExtensionFolder error:', err);
+      return { ok: false };
+    }
+  },
+
+  async openSettingsTab(tab = 'platforms', focusSection = 'bridge') {
+    if (!api || !api.openSettingsTab) return { ok: false };
+    try {
+      return (await api.openSettingsTab(tab, focusSection)) || { ok: true };
+    } catch (err) {
+      console.warn('[MediaService] openSettingsTab error:', err);
+      return { ok: false };
+    }
   },
 };
 

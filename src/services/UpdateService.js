@@ -1,7 +1,9 @@
 const { autoUpdater } = require('electron-updater');
-const { app } = require('electron');
+const { app, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
+
+const RELEASES_URL = 'https://github.com/kiru-studio/Ksync/releases/latest';
 
 const UPDATE_CONFIG_YAML = [
   'owner: kiru-studio',
@@ -117,9 +119,9 @@ class UpdateService {
       console.warn('[AutoUpdater] setFeedURL error:', err.message);
     }
 
-    // Configure autoUpdater
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
+    // Configure autoUpdater (disable silent background install/download on portable binaries)
+    autoUpdater.autoDownload = !this.isPortable;
+    autoUpdater.autoInstallOnAppQuit = !this.isPortable;
     autoUpdater.allowPrerelease = false;
 
     // Bypass Authenticode code-signing verification for unsigned open-source binaries
@@ -278,6 +280,15 @@ class UpdateService {
   }
 
   async downloadUpdate() {
+    if (this.isPortable) {
+      console.log('[AutoUpdater] Portable distribution detected — opening releases page');
+      try {
+        await shell.openExternal(RELEASES_URL);
+      } catch (err) {
+        console.warn('[AutoUpdater] Failed to open releases URL:', err.message);
+      }
+      return null;
+    }
     try {
       this.updateState({ state: 'downloading', percent: 0 });
       return await autoUpdater.downloadUpdate();
@@ -289,6 +300,15 @@ class UpdateService {
   }
 
   quitAndInstall() {
+    if (this.isPortable) {
+      console.log('[AutoUpdater] Portable distribution — opening releases URL instead of quitAndInstall');
+      try {
+        shell.openExternal(RELEASES_URL).catch(() => {});
+      } catch (err) {
+        console.error('[AutoUpdater] Portable release open error:', err);
+      }
+      return;
+    }
     console.log('[AutoUpdater] Quitting and installing update now...');
     try {
       autoUpdater.quitAndInstall(false, true);

@@ -128,3 +128,110 @@ export function getPlatformSearchUrl(platformId, title, artist) {
       return `https://open.spotify.com/search/${query}`;
   }
 }
+
+export const DEFAULT_ALBUM_ART =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">' +
+      '<rect fill="#181b24" width="128" height="128" rx="16"/>' +
+      '<circle cx="64" cy="64" r="34" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>' +
+      '<circle cx="64" cy="64" r="12" fill="#1db954" fill-opacity="0.75"/>' +
+    '</svg>'
+  );
+
+export function cleanTrackMatchString(str) {
+  if (!str) return '';
+  return String(str)
+    .toLowerCase()
+    .replace(/\s*[\(\[](feat|ft|with|from|remaster|mix|version|deluxe|bonus|radio|edit|live|mono|stereo|anniversary).*?[\)\]]/gi, '')
+    .replace(/\s*-\s*(from|remaster|mix|version|radio|edit|live|mono|stereo|bonus|deluxe).*$/gi, '')
+    .replace(/[^\p{L}\p{N}]/gu, '')
+    .trim();
+}
+
+export function isTrackMatch(track, currentTrack) {
+  if (!track || !currentTrack) return false;
+  const currentObj = typeof currentTrack === 'string' ? { title: currentTrack } : currentTrack;
+  if (
+    track.id &&
+    currentObj.id &&
+    !String(track.id).startsWith('smtc-') &&
+    !String(currentObj.id).startsWith('smtc-')
+  ) {
+    if (track.id === currentObj.id) return true;
+  }
+  if (track.uri && currentObj.uri && track.uri === currentObj.uri) return true;
+
+  const tTitle = cleanTrackMatchString(track.title || track.name);
+  const cTitle = cleanTrackMatchString(currentObj.title || currentObj.name);
+  if (!tTitle || !cTitle || tTitle !== cTitle) return false;
+
+  const tArtist = cleanTrackMatchString(
+    track.artist || (track.artists ? track.artists.map((a) => a.name).join(' ') : '')
+  );
+  const cArtist = cleanTrackMatchString(currentObj.artist);
+  if (tArtist && cArtist) {
+    if (tArtist.includes(cArtist) || cArtist.includes(tArtist)) return true;
+    return false;
+  }
+  return true;
+}
+
+export function formatTrackDuration(track) {
+  if (!track) return '';
+  const ms = track.duration_ms ?? track.durationMs;
+  if (typeof ms === 'number' && ms > 0) {
+    const totalSec = Math.floor(ms / 1000);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+  if (typeof track.duration === 'number' && track.duration > 0) {
+    const totalSec = Math.floor(track.duration);
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+  return '';
+}
+
+export const BRIDGE_PLATFORM_IDS = new Set(['ytmusic', 'youtube', 'spotify']);
+
+export function resolveTrackPlatform(track, fallbackTrack = null) {
+  const explicit = String(track?.platform || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const rawUri = String(track?.uri || track?.sourceUrl || track?.external_urls?.spotify || '').toLowerCase();
+  if (rawUri.startsWith('spotify:') || rawUri.includes('open.spotify.com')) return 'spotify';
+  if (rawUri.includes('music.youtube.com')) return 'ytmusic';
+  if (rawUri.includes('youtube.com') || rawUri.includes('youtu.be')) return 'youtube';
+  const fallback = String(fallbackTrack?.platform || '').trim().toLowerCase();
+  return fallback || '';
+}
+
+export function isBridgeSupportedPlatform(platform) {
+  return BRIDGE_PLATFORM_IDS.has(String(platform || '').trim().toLowerCase());
+}
+
+export function isBridgeConnectedForPlatform(bridgeStatus, platform) {
+  if (!bridgeStatus) return false;
+  const p = String(platform || '').trim().toLowerCase();
+  if (!p) return Boolean(bridgeStatus.connected);
+  if (bridgeStatus.platforms && bridgeStatus.platforms[p]) return true;
+  if (p === 'ytmusic' && bridgeStatus.pearConnected) return true;
+  return false;
+}
+
+export function shouldOfferBridgePrompt(platform, bridgeStatus) {
+  return isBridgeSupportedPlatform(platform) && !isBridgeConnectedForPlatform(bridgeStatus, platform);
+}
+
+export function isTrackDirectlyPlayable(track, currentTrack, queueItems, bridgeStatus) {
+  if (!track) return false;
+  if (track.isCurrent || isTrackMatch(track, currentTrack)) return true;
+  if (track.isHistory) return true;
+  if (Array.isArray(queueItems) && queueItems.some((item) => item?.isHistory && isTrackMatch(item, track))) {
+    return true;
+  }
+  const platform = resolveTrackPlatform(track, currentTrack);
+  return isBridgeConnectedForPlatform(bridgeStatus, platform);
+}

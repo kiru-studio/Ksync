@@ -1,9 +1,9 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 
 const SettingsContext = createContext(null);
 
 export const DEFAULT_SETTINGS = {
-  version: '2.6.0',
+  version: '2.6.1',
   position: {
     mode: 'top',
     style: 'full',
@@ -318,6 +318,35 @@ function hexToRgb(hex) {
 export function SettingsProvider({ children }) {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [isLoaded, setIsLoaded] = useState(false);
+  const settingsRef = useRef(DEFAULT_SETTINGS);
+  const extractedAccentRef = useRef(null);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  const applyExtractedAccentToDom = useCallback((accent, themingCfg) => {
+    if (typeof document === 'undefined' || !accent || !accent.hex) return;
+    const root = document.documentElement;
+    const theming = themingCfg || settingsRef.current?.theming || DEFAULT_SETTINGS.theming;
+    const isArtworkReactive =
+      (theming.backdropStyle === 'artwork' || theming.preset === 'artwork') &&
+      theming.artworkSampling !== false;
+    if (!isArtworkReactive) return;
+
+    root.style.setProperty('--accent', accent.hex);
+    if (accent.rgb) root.style.setProperty('--accent-rgb', accent.rgb);
+    if (accent.soft) root.style.setProperty('--accent-soft', accent.soft);
+    if (accent.glow) root.style.setProperty('--accent-glow', accent.glow);
+    root.style.setProperty('--progress-color', accent.hex);
+
+    const isDynamicLyrics =
+      theming.lyricsActiveColor === 'dynamic' || !theming.lyricsActiveColor;
+    if (isDynamicLyrics) {
+      root.style.setProperty('--dock-lyrics-active', accent.hex);
+      root.style.setProperty('--dock-lyrics-active-glow', accent.glow || accent.hex);
+    }
+  }, []);
 
   // Apply settings to document CSS variables (Live Preview Engine)
   const applyCssVariables = useCallback((s) => {
@@ -346,10 +375,11 @@ export function SettingsProvider({ children }) {
         `radial-gradient(at 0% 0%, ${acc}30 0px, transparent 55%), radial-gradient(at 100% 100%, ${sec}25 0px, transparent 55%), #0c0e14`
       );
     } else if (theming.backdropStyle === 'acrylic') {
-      root.style.setProperty(
-        '--dock-backdrop-bg',
-        theming.solidColor ? `${theming.solidColor}e6` : 'rgba(12, 14, 20, 0.90)'
-      );
+      const solid = theming.solidColor ? String(theming.solidColor).trim() : '';
+      const acrylicBg = solid
+        ? (/^#[0-9a-f]{6}$/i.test(solid) ? `${solid}e6` : solid)
+        : 'rgba(12, 14, 20, 0.90)';
+      root.style.setProperty('--dock-backdrop-bg', acrylicBg);
     }
 
     const isArtworkBackdrop = theming.backdropStyle === 'artwork' || theming.preset === 'artwork';
@@ -411,7 +441,19 @@ export function SettingsProvider({ children }) {
     const isArtworkReactive = (theming.backdropStyle === 'artwork' || theming.preset === 'artwork') && theming.artworkSampling !== false;
     let cachedAccent = null;
     if (isArtworkReactive) {
-      if (typeof window !== 'undefined' && window.location && window.location.search) {
+      if (extractedAccentRef.current && extractedAccentRef.current.hex) {
+        cachedAccent = extractedAccentRef.current;
+      }
+      if (!cachedAccent && typeof localStorage !== 'undefined') {
+        try {
+          const saved = localStorage.getItem('ksync_last_accent');
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (parsed && parsed.hex) cachedAccent = parsed;
+          }
+        } catch (_) {}
+      }
+      if (!cachedAccent && typeof window !== 'undefined' && window.location && window.location.search) {
         try {
           const params = new URLSearchParams(window.location.search);
           const qHex = params.get('accent');
@@ -425,14 +467,8 @@ export function SettingsProvider({ children }) {
           }
         } catch (_) {}
       }
-      if (!cachedAccent && typeof localStorage !== 'undefined') {
-        try {
-          const saved = localStorage.getItem('ksync_last_accent');
-          if (saved) {
-            const parsed = JSON.parse(saved);
-            if (parsed && parsed.hex) cachedAccent = parsed;
-          }
-        } catch (_) {}
+      if (cachedAccent) {
+        extractedAccentRef.current = cachedAccent;
       }
     }
 
@@ -531,14 +567,22 @@ export function SettingsProvider({ children }) {
 
   // Initial load
   useEffect(() => {
+    let active = true;
     const api = typeof window !== 'undefined' && window.electronAPI;
+    let unsubSettings = null;
+    let unsubAccentSync = null;
+
     if (api && api.getSettings) {
       api.getSettings().then((loaded) => {
+        if (!active) return;
         if (loaded) {
+          settingsRef.current = loaded;
           setSettings(loaded);
           applyCssVariables(loaded);
         }
         setIsLoaded(true);
+      }).catch(() => {
+        if (active) setIsLoaded(true);
       });
     } else {
       applyCssVariables(DEFAULT_SETTINGS);
@@ -546,9 +590,14 @@ export function SettingsProvider({ children }) {
     }
 
     if (api && api.onSettingsChanged) {
-      api.onSettingsChanged((updated) => {
+      unsubSettings = api.onSettingsChanged((updated) => {
+        if (!updated) return;
+        settingsRef.current = updated;
         setSettings((prev) => {
-          if (!prev) return updated;
+          if (!prev) {
+            applyCssVariables(updated);
+            return updated;
+          }
           const themingChanged = JSON.stringify(prev.theming) !== JSON.stringify(updated.theming);
           const framingChanged =
             prev.position?.style !== updated.position?.style ||
@@ -563,16 +612,35 @@ export function SettingsProvider({ children }) {
       });
     }
 
+    if (api && api.getCurrentAccent) {
+      api.getCurrentAccent().then((accent) => {
+        if (!active || !accent || !accent.hex) return;
+        extractedAccentRef.current = accent;
+        try {
+          localStorage.setItem('ksync_last_accent', JSON.stringify(accent));
+        } catch (_) {}
+        applyExtractedAccentToDom(accent, settingsRef.current?.theming);
+      }).catch(() => {});
+    }
+
+    if (api && api.onExtractedAccentSync) {
+      unsubAccentSync = api.onExtractedAccentSync((accent) => {
+        if (!accent || !accent.hex) return;
+        extractedAccentRef.current = accent;
+        try {
+          localStorage.setItem('ksync_last_accent', JSON.stringify(accent));
+        } catch (_) {}
+        applyExtractedAccentToDom(accent, settingsRef.current?.theming);
+      });
+    }
+
     const handleStorageAccent = (e) => {
       if ((e.key === 'ksync_last_accent' && e.newValue) || e.type === 'ksync:accent-changed') {
         try {
           const accent = e.type === 'ksync:accent-changed' ? e.detail : JSON.parse(e.newValue);
           if (accent && accent.hex) {
-            document.documentElement.style.setProperty('--accent', accent.hex);
-            if (accent.rgb) document.documentElement.style.setProperty('--accent-rgb', accent.rgb);
-            if (accent.soft) document.documentElement.style.setProperty('--accent-soft', accent.soft);
-            if (accent.glow) document.documentElement.style.setProperty('--accent-glow', accent.glow);
-            document.documentElement.style.setProperty('--progress-color', accent.hex);
+            extractedAccentRef.current = accent;
+            applyExtractedAccentToDom(accent, settingsRef.current?.theming);
           }
         } catch (_) {}
       }
@@ -582,10 +650,13 @@ export function SettingsProvider({ children }) {
     window.addEventListener('ksync:accent-changed', handleStorageAccent);
 
     return () => {
+      active = false;
+      if (typeof unsubSettings === 'function') unsubSettings();
+      if (typeof unsubAccentSync === 'function') unsubAccentSync();
       window.removeEventListener('storage', handleStorageAccent);
       window.removeEventListener('ksync:accent-changed', handleStorageAccent);
     };
-  }, [applyCssVariables]);
+  }, [applyCssVariables, applyExtractedAccentToDom]);
 
   const hasVisualThemingChanges = (p) => {
     if (!p) return false;
@@ -716,8 +787,26 @@ export function SettingsProvider({ children }) {
       const preset = allPresets.find((p) => p.id === targetId || (targetId === 'custom' && p.id === 'default'));
       if (!preset) return;
 
+      const cur = settings.theming || {};
       const updatedTheming = {
-        ...settings.theming,
+        ...DEFAULT_SETTINGS.theming,
+        customPresets: cur.customPresets || [],
+        favoritePresets: cur.favoritePresets || [],
+        customSwatches: cur.customSwatches || DEFAULT_SETTINGS.theming.customSwatches,
+        customFont: cur.customFont ?? null,
+        lyricsFontFamily: cur.lyricsFontFamily || DEFAULT_SETTINGS.theming.lyricsFontFamily,
+        lyricsFontSize: cur.lyricsFontSize ?? DEFAULT_SETTINGS.theming.lyricsFontSize,
+        lyricsFontWeight: cur.lyricsFontWeight ?? DEFAULT_SETTINGS.theming.lyricsFontWeight,
+        lyricsLineHeight: cur.lyricsLineHeight ?? DEFAULT_SETTINGS.theming.lyricsLineHeight,
+        lyricsLetterSpacing: cur.lyricsLetterSpacing ?? DEFAULT_SETTINGS.theming.lyricsLetterSpacing,
+        lyricsAlign: cur.lyricsAlign || DEFAULT_SETTINGS.theming.lyricsAlign,
+        lyricsScale: cur.lyricsScale ?? DEFAULT_SETTINGS.theming.lyricsScale,
+        lyricsColor: cur.lyricsColor || DEFAULT_SETTINGS.theming.lyricsColor,
+        artSize: cur.artSize ?? DEFAULT_SETTINGS.theming.artSize,
+        artCornerRadius: cur.artCornerRadius ?? DEFAULT_SETTINGS.theming.artCornerRadius,
+        albumArtStyle: cur.albumArtStyle || DEFAULT_SETTINGS.theming.albumArtStyle,
+        albumArtRipples: cur.albumArtRipples ?? DEFAULT_SETTINGS.theming.albumArtRipples,
+        albumArtGlow: cur.albumArtGlow ?? DEFAULT_SETTINGS.theming.albumArtGlow,
         ...preset,
         preset: targetId,
       };
@@ -790,20 +879,33 @@ export function SettingsProvider({ children }) {
   // Delete a custom preset
   const deleteCustomPreset = useCallback(
     (presetId) => {
-      const current = settings.theming?.customPresets || [];
+      const cur = settings.theming || {};
+      const current = cur.customPresets || [];
       const updated = current.filter((p) => p.id !== presetId);
-      const isCurrentActive = settings.theming?.preset === presetId;
-      updateSettings({
-        theming: {
-          customPresets: updated,
-          ...(isCurrentActive ? { preset: 'default' } : {}),
-        },
-      });
+      const isCurrentActive = cur.preset === presetId;
       if (isCurrentActive) {
-        applyPreset('default');
+        const defaultPreset = PRESET_THEMES.find((p) => p.id === 'custom') || {};
+        updateSettings({
+          theming: {
+            ...DEFAULT_SETTINGS.theming,
+            customPresets: updated,
+            favoritePresets: (cur.favoritePresets || []).filter((id) => id !== presetId),
+            customSwatches: cur.customSwatches || DEFAULT_SETTINGS.theming.customSwatches,
+            customFont: cur.customFont ?? null,
+            ...defaultPreset,
+            preset: 'custom',
+          },
+        });
+      } else {
+        updateSettings({
+          theming: {
+            customPresets: updated,
+            favoritePresets: (cur.favoritePresets || []).filter((id) => id !== presetId),
+          },
+        });
       }
     },
-    [settings.theming, updateSettings, applyPreset]
+    [settings.theming, updateSettings]
   );
 
   // Toggle favorite status of a preset
@@ -823,7 +925,7 @@ export function SettingsProvider({ children }) {
       const targetPreset = allPresets.find((p) => p.id === presetId) || settings.theming;
       const payload = {
         app: 'ksync',
-        version: '2.6.0',
+        version: '2.6.1',
         exportedAt: new Date().toISOString(),
         theme: targetPreset,
       };

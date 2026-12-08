@@ -2,15 +2,15 @@ import React, { useRef, useEffect, useState, useMemo } from 'react';
 import { ListMusic, Play, Heart, Search, X } from 'lucide-react';
 import MarqueeText from './MarqueeText';
 import MediaService from '../services/SpotifyService';
-import { getPlatformMeta } from '../utils/platforms';
-
-function formatDuration(msOrSec) {
-  if (!msOrSec) return '';
-  const totalSec = msOrSec > 1000 ? Math.floor(msOrSec / 1000) : Math.floor(msOrSec);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return `${m}:${s.toString().padStart(2, '0')}`;
-}
+import {
+  getPlatformMeta,
+  DEFAULT_ALBUM_ART,
+  isTrackMatch,
+  formatTrackDuration,
+  resolveTrackPlatform,
+  shouldOfferBridgePrompt,
+  isTrackDirectlyPlayable,
+} from '../utils/platforms';
 
 function formatHeaderTitle(rawSource) {
   if (!rawSource) return 'Up Next';
@@ -32,46 +32,32 @@ function formatArtists(artistString) {
   return artistString;
 }
 
-function cleanStringForMatch(str) {
-  if (!str) return '';
-  return str
-    .toLowerCase()
-    .replace(/\s*[\(\[](feat|ft|with|from|remaster|mix|version|deluxe|bonus|radio|edit|live|mono|stereo|anniversary).*?[\)\]]/gi, '')
-    .replace(/\s*-\s*(from|remaster|mix|version|radio|edit|live|mono|stereo|bonus|deluxe).*$/gi, '')
-    .replace(/[^a-z0-9]/gi, '')
-    .trim();
-}
-
-function isTrackMatch(track, currentTrack) {
-  if (!track || !currentTrack) return false;
-  if (track.id && currentTrack.id && !String(track.id).startsWith('smtc-') && !String(currentTrack.id).startsWith('smtc-')) {
-    if (track.id === currentTrack.id) return true;
-  }
-  if (track.uri && currentTrack.uri && track.uri === currentTrack.uri) return true;
-
-  const tTitle = cleanStringForMatch(track.title || track.name);
-  const cTitle = cleanStringForMatch(currentTrack.title || currentTrack.name);
-  if (!tTitle || !cTitle || tTitle !== cTitle) return false;
-
-  const tArtist = cleanStringForMatch(track.artist || (track.artists ? track.artists.map((a) => a.name).join(' ') : ''));
-  const cArtist = cleanStringForMatch(currentTrack.artist);
-  if (tArtist && cArtist) {
-    if (tArtist.includes(cArtist) || cArtist.includes(tArtist)) return true;
-    return tTitle.length >= 4;
-  }
-  return true;
-}
-
 const QueuePanel = ({
   queue,
   favorites = [],
   currentTrack,
   isPlaying = false,
+  bridgeStatus = null,
   onPlayTrack,
   onToggleFavorite,
+  onSetupBridge,
 }) => {
   const [panelMode, setPanelMode] = useState('queue'); // 'queue' | 'favorites'
   const [favQuery, setFavQuery] = useState('');
+  const [bridgePromptActive, setBridgePromptActive] = useState(false);
+  const bridgePromptTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current);
+    };
+  }, []);
+
+  const triggerBridgePrompt = () => {
+    setBridgePromptActive(true);
+    if (bridgePromptTimerRef.current) clearTimeout(bridgePromptTimerRef.current);
+    bridgePromptTimerRef.current = setTimeout(() => setBridgePromptActive(false), 2600);
+  };
 
   const items = Array.isArray(queue?.items) ? queue.items : (Array.isArray(queue) ? queue : []);
   const meta = queue && !Array.isArray(queue) ? queue : {};
@@ -108,10 +94,28 @@ const QueuePanel = ({
     }
   }, [panelMode, currentTrack?.id, currentTrack?.title, isUserHovering]);
 
-  const handleTrackActivate = (track, queueOffset) => {
+  const handleTrackActivate = async (track, queueOffset) => {
     if (!onPlayTrack) return;
     const targetRef = track.uri || track.sourceUrl || track.id || null;
-    onPlayTrack(targetRef, queueOffset, track, meta.contextUri);
+    const result = await onPlayTrack(targetRef, queueOffset, track, meta.contextUri);
+    if (result?.needsBridge) {
+      triggerBridgePrompt();
+    }
+  };
+
+  const offerBridgeBar = useMemo(() => {
+    if (shouldOfferBridgePrompt(activePlatform, bridgeStatus)) return true;
+    return displayItems.some((item) =>
+      shouldOfferBridgePrompt(resolveTrackPlatform(item, currentTrack), bridgeStatus)
+    );
+  }, [activePlatform, bridgeStatus, displayItems, currentTrack]);
+
+  const handleOpenBridgeSetup = () => {
+    if (onSetupBridge) {
+      onSetupBridge();
+    } else {
+      MediaService.openSettingsTab('platforms', 'bridge');
+    }
   };
 
   const handleRemoveFavorite = async (e, favTrack) => {
@@ -158,7 +162,7 @@ const QueuePanel = ({
     }
   };
 
-  const currentIndex = items.findIndex((t) => isTrackMatch(t, currentTrack));
+  const currentIndex = items.findIndex((t) => !!t.isCurrent || isTrackMatch(t, currentTrack));
 
   return (
     <div
@@ -236,6 +240,22 @@ const QueuePanel = ({
         </div>
       )}
 
+      {/* Slim Inline Bridge Prompt (zero-tab policy) */}
+      {(offerBridgeBar || bridgePromptActive) && (
+        <div className={`bridge-inline-prompt ${bridgePromptActive ? 'is-highlighted' : ''}`}>
+          <span className="bridge-inline-text">
+            Connect Browser Bridge for silent 1-click play
+          </span>
+          <button
+            type="button"
+            className="bridge-inline-setup-btn"
+            onClick={handleOpenBridgeSetup}
+          >
+            Setup
+          </button>
+        </div>
+      )}
+
       {/* Cards Area */}
       <div
         className="queue-cards-area"
@@ -247,7 +267,7 @@ const QueuePanel = ({
             const trackTitle = track.title || track.name || 'Unknown Title';
             const trackArtist = track.artist || 'Unknown Artist';
             const isCurrent = !!track.isCurrent || isTrackMatch(track, currentTrack);
-            const durationFormatted = formatDuration(track.duration_ms || track.durationMs || track.duration);
+            const durationFormatted = formatTrackDuration(track);
 
             let queueOffset = 0;
             if (isCurrent) {
@@ -260,12 +280,13 @@ const QueuePanel = ({
             }
 
             const itemPlatform = track.platform ? getPlatformMeta(track.platform, track.appName) : null;
+            const isPlayable = isTrackDirectlyPlayable(track, currentTrack, items, bridgeStatus);
 
             return (
               <div
                 key={track.key || track.id || track.uri || idx}
                 ref={panelMode === 'queue' && isCurrent ? nowPlayingRowRef : null}
-                className={`queue-card ${isCurrent ? 'now-playing-row' : ''}`}
+                className={`queue-card ${isCurrent ? 'now-playing-row' : ''} ${!isPlayable ? 'queue-card-preview' : ''}`}
                 role="button"
                 tabIndex={0}
                 onClick={() => handleTrackActivate(track, queueOffset)}
@@ -273,10 +294,10 @@ const QueuePanel = ({
               >
                 <div className="queue-card-art">
                   <img
-                    src={track.albumArt || '/default-album-art.png'}
+                    src={track.albumArt || DEFAULT_ALBUM_ART}
                     alt=""
                     onError={(e) => {
-                      e.target.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect fill="%23222" width="32" height="32" rx="6"/></svg>';
+                      e.currentTarget.src = DEFAULT_ALBUM_ART;
                     }}
                   />
 
@@ -286,11 +307,11 @@ const QueuePanel = ({
                       <span className="eq-bar eq-2" />
                       <span className="eq-bar eq-3" />
                     </div>
-                  ) : (
+                  ) : isPlayable ? (
                     <div className="queue-card-play-overlay">
                       <Play size={11} fill="#fff" />
                     </div>
-                  )}
+                  ) : null}
                 </div>
 
                 <div className="queue-card-text">
@@ -301,6 +322,15 @@ const QueuePanel = ({
                     {panelMode === 'queue' && track.isHistory && !isCurrent ? ' · Played' : ''}
                   </span>
                 </div>
+
+                {!isPlayable && !isCurrent && (
+                  <span
+                    className="queue-preview-pill"
+                    title="Connect Browser Bridge for silent playback"
+                  >
+                    Preview
+                  </span>
+                )}
 
                 {panelMode === 'favorites' ? (
                   <button
