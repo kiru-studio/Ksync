@@ -25,6 +25,10 @@ namespace smtc_bridge
         public string Album { get; set; } = "";
         public string? ArtBase64 { get; set; }
         public string ArtCacheKey { get; set; } = "";
+        public string PreviousArtSignature { get; set; } = "";
+        public string? PreviousArtBase64 { get; set; }
+        public int ArtRetryGeneration { get; set; }
+        public int ArtRetryScheduledGen { get; set; }
         public bool IsPlaying { get; set; }
         public double StartTimeMs { get; set; }
         public double PositionMs { get; set; }
@@ -267,6 +271,7 @@ namespace smtc_bridge
 
                 string artSignature = $"{rawTitle}:::{rawArtist}:::{rawAlbum}";
                 string? existingArt = null;
+                string? priorArtToCompare = null;
                 bool needsArtFetch = invalidateArt;
 
                 lock (_lock)
@@ -274,9 +279,15 @@ namespace smtc_bridge
                     if (_sessions.TryGetValue(session.Id, out var existing))
                     {
                         existingArt = existing.ArtBase64;
-                        if (existing.ArtCacheKey != artSignature || string.IsNullOrEmpty(existing.ArtBase64))
+                        if (existing.ArtCacheKey != artSignature)
                         {
                             needsArtFetch = true;
+                            priorArtToCompare = existing.ArtBase64;
+                        }
+                        else if (string.IsNullOrEmpty(existing.ArtBase64))
+                        {
+                            needsArtFetch = true;
+                            priorArtToCompare = existing.PreviousArtBase64;
                         }
                     }
                 }
@@ -284,30 +295,12 @@ namespace smtc_bridge
                 string? artBase64 = existingArt;
                 if (needsArtFetch)
                 {
-                    artBase64 = null;
-                    try
-                    {
-                        if (mediaProperties?.Thumbnail != null)
-                        {
-                            using var stream = mediaProperties.Thumbnail.OpenReadAsync().GetAwaiter().GetResult();
-                            using var memStream = new MemoryStream();
-                            using (var buffer = stream.AsStreamForRead())
-                            {
-                                buffer.CopyTo(memStream);
-                            }
-                            var bytes = memStream.ToArray();
-                            if (bytes.Length > 0)
-                            {
-                                string mime = (!string.IsNullOrWhiteSpace(stream.ContentType) &&
-                                               stream.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
-                                    ? stream.ContentType
-                                    : "image/jpeg";
-                                artBase64 = $"data:{mime};base64," + Convert.ToBase64String(bytes);
-                            }
-                        }
-                    }
-                    catch { }
+                    artBase64 = ReadThumbnailDataUrl(mediaProperties);
                 }
+
+                bool scheduleArtRetry = false;
+                int retryGen = 0;
+                string? staleArtForRetry = null;
 
                 lock (_lock)
                 {
@@ -315,6 +308,36 @@ namespace smtc_bridge
 
                     bool wasPlaying = tracked.IsPlaying;
                     bool trackChanged = tracked.Title != cleanTitle || tracked.Artist != cleanArtist;
+                    bool signatureChanged = !string.Equals(tracked.ArtCacheKey, artSignature, StringComparison.Ordinal);
+
+                    if (signatureChanged)
+                    {
+                        tracked.PreviousArtSignature = tracked.ArtCacheKey;
+                        tracked.PreviousArtBase64 = tracked.ArtBase64;
+                        tracked.ArtRetryGeneration++;
+                    }
+                    else if (!string.IsNullOrEmpty(artBase64) &&
+                             !string.Equals(artBase64, tracked.ArtBase64, StringComparison.Ordinal) &&
+                             !string.Equals(artBase64, tracked.PreviousArtBase64, StringComparison.Ordinal))
+                    {
+                        tracked.ArtRetryGeneration++;
+                    }
+
+                    string? compareBaseline = priorArtToCompare ?? tracked.PreviousArtBase64;
+                    bool isStaleSameArt = !string.IsNullOrEmpty(artBase64) &&
+                                          !string.IsNullOrEmpty(compareBaseline) &&
+                                          (trackChanged || signatureChanged) &&
+                                          string.Equals(artBase64, compareBaseline, StringComparison.Ordinal);
+
+                    if ((string.IsNullOrEmpty(artBase64) || isStaleSameArt) &&
+                        !string.IsNullOrWhiteSpace(cleanTitle) &&
+                        tracked.ArtRetryScheduledGen != tracked.ArtRetryGeneration)
+                    {
+                        tracked.ArtRetryScheduledGen = tracked.ArtRetryGeneration;
+                        scheduleArtRetry = true;
+                        retryGen = tracked.ArtRetryGeneration;
+                        staleArtForRetry = isStaleSameArt ? compareBaseline : null;
+                    }
 
                     tracked.Platform = platform;
                     tracked.AppName = appName;
@@ -354,8 +377,79 @@ namespace smtc_bridge
                         bypassDedup: bypassDedup,
                         syncAppVolumeOnActive: startedPlaying && tracked.SessionId == _activeSessionId);
                 }
+
+                if (scheduleArtRetry)
+                {
+                    ScheduleArtRetry(session, session.Id, artSignature, retryGen, staleArtForRetry);
+                }
             }
             catch { }
+        }
+
+        private static string? ReadThumbnailDataUrl(GlobalSystemMediaTransportControlsSessionMediaProperties? mediaProperties)
+        {
+            try
+            {
+                if (mediaProperties?.Thumbnail == null) return null;
+                using var stream = mediaProperties.Thumbnail.OpenReadAsync().GetAwaiter().GetResult();
+                using var memStream = new MemoryStream();
+                using (var buffer = stream.AsStreamForRead())
+                {
+                    buffer.CopyTo(memStream);
+                }
+                var bytes = memStream.ToArray();
+                if (bytes.Length == 0) return null;
+
+                string mime = (!string.IsNullOrWhiteSpace(stream.ContentType) &&
+                               stream.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                    ? stream.ContentType
+                    : "image/jpeg";
+                return $"data:{mime};base64," + Convert.ToBase64String(bytes);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static void ScheduleArtRetry(MediaSession session, string sessionId, string expectedSignature, int expectedGen, string? staleArtBase64)
+        {
+            _ = Task.Run(async () =>
+            {
+                int[] delaysMs = { 400, 800 }; // ~400ms and ~1200ms cumulative
+                foreach (int delay in delaysMs)
+                {
+                    await Task.Delay(delay);
+                    lock (_lock)
+                    {
+                        if (!_sessions.TryGetValue(sessionId, out var current)) return;
+                        if (current.ArtRetryGeneration != expectedGen) return;
+                        if (!string.Equals(current.ArtCacheKey, expectedSignature, StringComparison.Ordinal)) return;
+                    }
+
+                    try
+                    {
+                        var mediaProps = session.ControlSession.TryGetMediaPropertiesAsync().GetAwaiter().GetResult();
+                        string? freshArt = ReadThumbnailDataUrl(mediaProps);
+                        if (!string.IsNullOrEmpty(freshArt) &&
+                            !string.Equals(freshArt, staleArtBase64, StringComparison.Ordinal))
+                        {
+                            lock (_lock)
+                            {
+                                if (!_sessions.TryGetValue(sessionId, out var current)) return;
+                                if (current.ArtRetryGeneration != expectedGen) return;
+                                if (!string.Equals(current.ArtCacheKey, expectedSignature, StringComparison.Ordinal)) return;
+
+                                current.ArtBase64 = freshArt;
+                                current.ArtRetryGeneration++;
+                                EvaluateAndBroadcastLocked(forceEmit: true, bypassDedup: true);
+                            }
+                            return;
+                        }
+                    }
+                    catch { }
+                }
+            });
         }
 
         private static bool IsPlatformEnabled(string platform)
@@ -1071,6 +1165,8 @@ namespace smtc_bridge
                                 }
                                 long targetTicks = (long)((activeTracked.StartTimeMs + posMs) * 10000.0);
                                 await session.ControlSession.TryChangePlaybackPositionAsync(targetTicks);
+                                await Task.Delay(80);
+                                RefreshSessionState(session, invalidateArt: false, bypassDedup: true);
                             }
                             break;
                         case "setShuffle":

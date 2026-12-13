@@ -296,6 +296,7 @@ const QueuePanel = ({
                   <img
                     src={track.albumArt || DEFAULT_ALBUM_ART}
                     alt=""
+                    referrerPolicy="no-referrer"
                     onError={(e) => {
                       e.currentTarget.src = DEFAULT_ALBUM_ART;
                     }}

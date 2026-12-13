@@ -664,6 +664,7 @@ class PlaybackBridgeService extends EventEmitter {
       let rank = 0;
       if (activeTrack && activeTrack.title && tab.title && tracksMatch(tab, activeTrack)) rank += 100;
       if (requested && tab.platform === requested) rank += 40;
+      else if (requested === 'browser' && ['ytmusic', 'youtube', 'spotify'].includes(tab.platform)) rank += 25;
       if (tab.isPlaying) rank += 30;
       if (tab.audible) rank += 20;
       if (tab.active) rank += 10;
@@ -748,15 +749,34 @@ class PlaybackBridgeService extends EventEmitter {
     const p = String(state.platform || '').toLowerCase();
 
     const tab = this.findBestExtensionTab(p, state);
-    if (tab && (tab.videoId || tab.queue.length > 0)) {
-      const tabMatches = tab.title && tracksMatch(tab, state);
+    if (tab && (tab.videoId || tab.queue.length > 0 || (p === 'browser' && tab.isPlaying && tab.platform))) {
+      const tabMatches = Boolean(tab.title && tracksMatch(tab, state));
       const qHit = tab.queue.find((q) => tracksMatch(q, state));
-      if (tabMatches || qHit) {
-        const videoId = state.videoId || (tabMatches ? tab.videoId : null) || qHit?.videoId || null;
-        if (videoId && videoId !== state.videoId) {
-          return { ...state, videoId };
+      if (tabMatches || qHit || (p === 'browser' && tab.isPlaying && tab.platform)) {
+        const upgraded = { ...state };
+        if (p === 'browser' && tab.platform) {
+          const appNameMap = {
+            ytmusic: 'YouTube Music',
+            youtube: 'YouTube',
+            spotify: 'Spotify Web',
+          };
+          upgraded.platform = tab.platform;
+          if (appNameMap[tab.platform]) {
+            upgraded.appName = appNameMap[tab.platform];
+          }
         }
-        return state;
+        const matchedArt = (tabMatches ? tab.albumArt : null) || qHit?.albumArt || (p === 'browser' ? tab.albumArt : null);
+        if (!upgraded.artBase64 && matchedArt) {
+          upgraded.artBase64 = matchedArt;
+        }
+        if (!upgraded.albumArt && (upgraded.artBase64 || matchedArt)) {
+          upgraded.albumArt = upgraded.artBase64 || matchedArt;
+        }
+        const videoId = upgraded.videoId || (tabMatches ? tab.videoId : null) || qHit?.videoId || (p === 'browser' ? tab.videoId : null) || null;
+        if (videoId) {
+          upgraded.videoId = videoId;
+        }
+        return upgraded;
       }
     }
 

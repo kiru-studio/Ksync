@@ -195,7 +195,7 @@ export function formatTrackDuration(track) {
   return '';
 }
 
-export const BRIDGE_PLATFORM_IDS = new Set(['ytmusic', 'youtube', 'spotify']);
+export const BRIDGE_PLATFORM_IDS = new Set(['ytmusic', 'youtube', 'spotify', 'browser']);
 
 export function resolveTrackPlatform(track, fallbackTrack = null) {
   const explicit = String(track?.platform || '').trim().toLowerCase();
@@ -216,6 +216,13 @@ export function isBridgeConnectedForPlatform(bridgeStatus, platform) {
   if (!bridgeStatus) return false;
   const p = String(platform || '').trim().toLowerCase();
   if (!p) return Boolean(bridgeStatus.connected);
+  if (p === 'browser') {
+    return Boolean(
+      bridgeStatus.platforms?.ytmusic ||
+        bridgeStatus.platforms?.youtube ||
+        bridgeStatus.platforms?.spotify
+    );
+  }
   if (bridgeStatus.platforms && bridgeStatus.platforms[p]) return true;
   if (p === 'ytmusic' && bridgeStatus.pearConnected) return true;
   return false;
@@ -234,4 +241,94 @@ export function isTrackDirectlyPlayable(track, currentTrack, queueItems, bridgeS
   }
   const platform = resolveTrackPlatform(track, currentTrack);
   return isBridgeConnectedForPlatform(bridgeStatus, platform);
+}
+
+/**
+ * Coordinates smooth 60fps drag seek previews with throttled commit callbacks.
+ */
+export function startThrottledSeekDrag({
+  event,
+  trackEl,
+  duration,
+  fallbackTime = 0,
+  onPreview,
+  onCommit,
+  onEnd,
+  throttleMs = 120,
+}) {
+  if (!trackEl || !duration || duration <= 0) return;
+  let lastEmitAt = 0;
+  let lastCommitted = null;
+  let pendingTimer = null;
+  let latestTime = fallbackTime;
+  let finished = false;
+
+  const calc = (clientX) => {
+    if (!trackEl || !trackEl.isConnected) return { time: latestTime, pct: 0 };
+    const rect = trackEl.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return { time: latestTime, pct: 0 };
+    const x = Math.max(0, Math.min(clientX - rect.left, rect.width));
+    const ratio = x / rect.width;
+    return {
+      time: Math.max(0, Math.min(duration, ratio * duration)),
+      pct: ratio * 100,
+    };
+  };
+
+  const commit = (sec) => {
+    if (!onCommit) return;
+    lastEmitAt = Date.now();
+    lastCommitted = sec;
+    onCommit(sec);
+  };
+
+  const initial = calc(event.clientX);
+  latestTime = initial.time;
+  if (onPreview) onPreview(initial.time, initial.pct);
+  commit(initial.time);
+
+  const onPointerMove = (me) => {
+    if (finished) return;
+    const next = calc(me.clientX);
+    latestTime = next.time;
+    if (onPreview) onPreview(next.time, next.pct);
+    if (!onCommit) return;
+    const remaining = throttleMs - (Date.now() - lastEmitAt);
+    if (remaining <= 0) {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      commit(next.time);
+    } else if (!pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (!finished) commit(latestTime);
+      }, remaining);
+    }
+  };
+
+  const onPointerUp = (ue) => {
+    if (finished) return;
+    finished = true;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    const clientX = typeof ue?.clientX === 'number' ? ue.clientX : event.clientX;
+    const finalRes = calc(clientX);
+    latestTime = finalRes.time;
+    if (onPreview) onPreview(finalRes.time, finalRes.pct);
+    if (lastCommitted === null || Math.abs(finalRes.time - lastCommitted) > 0.05) {
+      commit(finalRes.time);
+    }
+    if (onEnd) onEnd(finalRes.time);
+    window.removeEventListener('pointermove', onPointerMove);
+    window.removeEventListener('pointerup', onPointerUp);
+    window.removeEventListener('pointercancel', onPointerUp);
+  };
+
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
 }

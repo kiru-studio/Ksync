@@ -160,7 +160,7 @@ export default function SettingsApp() {
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [hotkeyCombo, setHotkeyCombo] = useState('Ctrl + Alt + S');
   const [customHex, setCustomHex] = useState('');
-  const [appVersion, setAppVersion] = useState('2.6.1');
+  const [appVersion, setAppVersion] = useState('2.6.2');
   const [updateStatus, setUpdateStatus] = useState({ state: 'idle', percent: 0, version: null });
   const [bridgeStatus, setBridgeStatus] = useState({
     connected: false,
@@ -4204,12 +4204,12 @@ export default function SettingsApp() {
 
               const copyBridgeText = async (field, text) => {
                 if (!text) return;
-                try {
-                  await navigator.clipboard.writeText(text);
+                const res = await MediaService.copyText(text);
+                if (res?.ok) {
                   setBridgeCopiedField(field);
                   if (bridgeCopyTimerRef.current) clearTimeout(bridgeCopyTimerRef.current);
                   bridgeCopyTimerRef.current = setTimeout(() => setBridgeCopiedField(null), 2000);
-                } catch (_) {}
+                }
               };
 
               const bridgeTargets = [

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, screen, ipcMain, Tray, nativeImage, Menu, globalShortcut, shell } = require('electron');
+const { app, BrowserWindow, screen, ipcMain, Tray, nativeImage, Menu, globalShortcut, shell, clipboard } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');
@@ -332,13 +332,16 @@ function getAutoHideDelayMs(settings) {
 }
 
 let smtcProcess = null;
-const platformTrackHistory = new Map(); // platformId -> recent track array (max 25)
+const platformTrackHistory = new Map(); // platformId -> chronological track array [oldest..newest] (max 25)
+const platformCurrentTrackKey = new Map(); // platformId -> normKey of active item
 
 function recordPlatformTrack(state) {
   if (!state || !state.title || state.type === 'noSession') return;
   const platform = (state.platform || 'spotify').toLowerCase();
   const list = platformTrackHistory.get(platform) || [];
   const normKey = `${state.title.toLowerCase().trim()}:::${(state.artist || '').toLowerCase().trim()}`;
+  const prevCurKey = platformCurrentTrackKey.get(platform) || null;
+  const prevCurIdx = prevCurKey ? list.findIndex((t) => t.normKey === prevCurKey) : -1;
   const existingIdx = list.findIndex((t) => t.normKey === normKey);
   const entry = {
     id: `history-${platform}-${normKey}`,
@@ -346,7 +349,7 @@ function recordPlatformTrack(state) {
     title: state.title,
     artist: state.artist || 'Unknown Artist',
     album: state.album || '',
-    albumArt: state.artBase64 || null,
+    albumArt: state.artBase64 || state.albumArt || null,
     duration_ms: state.durationMs || 0,
     platform,
     appName: state.appName || platform,
@@ -354,15 +357,22 @@ function recordPlatformTrack(state) {
     playedAt: Date.now(),
   };
 
-  if (existingIdx === 0) {
-    // Keep existing artwork if new update omitted it
-    if (!entry.albumArt && list[0].albumArt) entry.albumArt = list[0].albumArt;
-    list[0] = entry;
+  if (existingIdx >= 0) {
+    // Keep existing artwork if new update omitted it, or prefer data: base64 over external url
+    const prevArt = list[existingIdx].albumArt;
+    if (!entry.albumArt && prevArt) entry.albumArt = prevArt;
+    list[existingIdx] = entry;
   } else {
-    if (existingIdx > 0) list.splice(existingIdx, 1);
-    list.unshift(entry);
-    if (list.length > 25) list.length = 25;
+    // If stepping forward to a brand-new track while positioned back in history, trim stale forward branch
+    if (prevCurIdx >= 0 && prevCurIdx < list.length - 1) {
+      list.splice(prevCurIdx + 1);
+    }
+    list.push(entry);
+    if (list.length > 25) {
+      list.splice(0, list.length - 25);
+    }
   }
+  platformCurrentTrackKey.set(platform, normKey);
   platformTrackHistory.set(platform, list);
 }
 let cachedSystemVolume = typeof initialSettings.audio?.lastSystemVolume === 'number'
@@ -505,12 +515,12 @@ function startSmtcSidecar() {
           broadcastToDocks('smtc-player-state', enrichedState);
           sendToWindow(settingsWindow, 'smtc-player-state', enrichedState);
 
-          // If an active or revealing track peek lacks artwork and SMTC now delivered artBase64 for the same track, patch in-place
+          // If an active or revealing track peek lacks artwork or SMTC delayed-retry delivered updated artBase64, patch in-place
           if (
             enrichedState.type === 'nowPlaying' &&
             enrichedState.artBase64 &&
             lastTrackPeekData &&
-            !lastTrackPeekData.albumArt &&
+            enrichedState.artBase64 !== lastTrackPeekData.albumArt &&
             peekWindow &&
             !peekWindow.isDestroyed() &&
             (peekWindow.isVisible() || pendingPeekReveal) &&
@@ -1128,18 +1138,21 @@ function createWindow() {
     try {
       const activeTrack = currentTrack || lastBroadcastedPlayerState;
       const activePlatform = (activeTrack?.platform || lastBroadcastedPlayerState?.platform || 'spotify').toLowerCase();
-      const historyList = (platformTrackHistory.get(activePlatform) || []).map(({ normKey, ...rest }) => rest);
+      const rawHistoryList = platformTrackHistory.get(activePlatform) || [];
       const bridgeStatus = PlaybackBridgeService.getStatus();
       const appLabel = activeTrack?.appName || activePlatform;
-
-      const recentHistory = historyList.slice(0, 10);
-      const chronologicalHistory = recentHistory.length > 0
-        ? [...recentHistory.slice(1).reverse(), recentHistory[0]].map((item, idx, arr) => ({
-            ...item,
-            isHistory: true,
-            isCurrent: idx === arr.length - 1,
-          }))
-        : [];
+      const curHistKey = platformCurrentTrackKey.get(activePlatform) || null;
+      const curHistIdx = curHistKey ? rawHistoryList.findIndex((t) => t.normKey === curHistKey) : (rawHistoryList.length - 1);
+      const startHistIdx = rawHistoryList.length > 10
+        ? Math.max(0, Math.min(rawHistoryList.length - 10, Math.max(0, curHistIdx - 6)))
+        : 0;
+      const chronologicalHistory = rawHistoryList
+        .slice(startHistIdx, startHistIdx + 10)
+        .map(({ normKey, ...rest }, idx, arr) => ({
+          ...rest,
+          isHistory: true,
+          isCurrent: curHistKey ? normKey === curHistKey : (idx === arr.length - 1),
+        }));
 
       const liveQueue = await PlaybackBridgeService.getLiveQueue(activePlatform, activeTrack);
       const isLiveQueue = Boolean(liveQueue && Array.isArray(liveQueue.items) && liveQueue.items.length > 0);
@@ -1240,6 +1253,10 @@ function createWindow() {
 
   async function executeSmtcSteps(cmd, count) {
     const steps = Math.min(Math.max(1, count || 1), 30);
+    if (cmd === 'previous' && (lastBroadcastedPlayerState?.positionMs || 0) > 2500 && lastBroadcastedPlayerState?.canSeek !== false) {
+      sendSmtcCommand({ cmd: 'seek', positionMs: 0 });
+      await new Promise((r) => setTimeout(r, 150));
+    }
     for (let i = 0; i < steps; i++) {
       sendSmtcCommand({ cmd });
       if (i < steps - 1) {
@@ -1945,6 +1962,14 @@ function createWindow() {
     }
     return { ok: false, error: 'Invalid URL' };
   });
+  ipcMain.handle('copy-text', (_, text) => {
+    try {
+      clipboard.writeText(String(text ?? ''));
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
   ipcMain.handle('open-settings-window', () => {
     openSettingsWindow();
     return { ok: true };
@@ -2348,7 +2373,7 @@ function showTrackPeek(trackData) {
 
   // Deduplicate rapid multi-monitor triggerTrackPeek calls for the same track
   if (isSameTrack && (isCurrentlyActive || Date.now() - lastPeekShowTimestamp < 2500)) {
-    if (enrichedTrack.albumArt && !lastTrackPeekData.albumArt && isCurrentlyActive) {
+    if (enrichedTrack.albumArt && enrichedTrack.albumArt !== lastTrackPeekData.albumArt && isCurrentlyActive) {
       lastTrackPeekData = { ...lastTrackPeekData, albumArt: enrichedTrack.albumArt };
       sendToWindow(win, 'track-peek-data', { ...lastTrackPeekData, isArtPatch: true });
     }

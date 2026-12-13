@@ -1,6 +1,6 @@
 {
   "name": "ksync",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "A zero-auth multi-platform music dock with auto-hide, synced lyrics, CoreAudio routing, and native Windows SMTC controls",
   "main": "main.js",
   "scripts": {

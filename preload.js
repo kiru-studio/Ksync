@@ -116,6 +116,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openSpotifyApp: () => ipcRenderer.invoke('open-spotify-app'),
   openPlatformApp: (platformId) => ipcRenderer.invoke('open-platform-app', platformId),
   openExternalUrl: (url) => ipcRenderer.invoke('open-external-url', url),
+  copyText: (text) => ipcRenderer.invoke('copy-text', text),
 
   // Windows System Master Audio & Per-App WASAPI Volume APIs
   getSystemVolume: () => ipcRenderer.invoke('get-system-volume'),

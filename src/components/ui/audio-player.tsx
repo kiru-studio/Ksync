@@ -22,6 +22,7 @@ import {
   resolveTrackPlatform,
   shouldOfferBridgePrompt,
   isTrackDirectlyPlayable,
+  startThrottledSeekDrag,
 } from '../../utils/platforms'
 
 const buttonVariants = cva(
@@ -572,41 +573,33 @@ function AudioPlayer({
     }
   }
 
-  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0
   const seekTrackRef = useRef<HTMLDivElement>(null)
   const [isSeekDragging, setIsSeekDragging] = useState(false)
+  const [dragSeekTime, setDragSeekTime] = useState<number | null>(null)
+  const displayTime = dragSeekTime !== null ? dragSeekTime : currentTime
+  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0
 
   const handleSeekPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!canSeek || !duration || !onChange) return
+    if (!canSeek || !duration || !onChange || !seekTrackRef.current) return
     e.stopPropagation()
     e.preventDefault()
     setIsSeekDragging(true)
-
-    const calcSeek = (clientX: number) => {
-      if (!seekTrackRef.current) return currentTime
-      const rect = seekTrackRef.current.getBoundingClientRect()
-      if (!rect || rect.width <= 0) return currentTime
-      const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width))
-      const pct = (clickX / rect.width) * 100
-      setHoverPercent(pct)
-      setHoverTime((pct / 100) * duration)
-      return (clickX / rect.width) * duration
-    }
-
-    onChange(calcSeek(e.clientX))
-
-    const onPointerMove = (me: PointerEvent) => {
-      onChange(calcSeek(me.clientX))
-    }
-    const onPointerUp = () => {
-      setIsSeekDragging(false)
-      window.removeEventListener('pointermove', onPointerMove)
-      window.removeEventListener('pointerup', onPointerUp)
-      window.removeEventListener('pointercancel', onPointerUp)
-    }
-    window.addEventListener('pointermove', onPointerMove)
-    window.addEventListener('pointerup', onPointerUp)
-    window.addEventListener('pointercancel', onPointerUp)
+    startThrottledSeekDrag({
+      event: e,
+      trackEl: seekTrackRef.current,
+      duration,
+      fallbackTime: currentTime,
+      onPreview: (sec, pct) => {
+        setDragSeekTime(sec)
+        setHoverPercent(pct)
+        setHoverTime(sec)
+      },
+      onCommit: (sec) => onChange(sec),
+      onEnd: () => {
+        setIsSeekDragging(false)
+        setDragSeekTime(null)
+      },
+    })
   }
 
   const handleSeekMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -696,6 +689,7 @@ function AudioPlayer({
                 src={artworkUrl}
                 alt="Album Art"
                 className="art-img art-img-current"
+                referrerPolicy="no-referrer"
                 onError={(e) => {
                   // @ts-ignore
                   e.target.src = DEFAULT_ALBUM_ART;
@@ -834,7 +828,7 @@ function AudioPlayer({
       {/* Dynamic Audio Wave Progress Bar */}
       <div className="flex items-center gap-2.5 w-full px-1 select-none">
         <span className="shrink-0 text-[11px] font-mono tabular-nums text-white/50 w-8 text-left select-none">
-          {formatTime(currentTime)}
+          {formatTime(displayTime)}
         </span>
 
         <div
@@ -881,7 +875,7 @@ function AudioPlayer({
           <div className={cn("flat-progress-container", !isPlaying && "active")}>
             <div
               className="flat-progress-fill"
-              style={{ width: `${progressPercent}%` }}
+              style={{ width: `${progressPercent}%`, transition: isSeekDragging ? 'none' : undefined }}
             />
           </div>
 
@@ -901,7 +895,7 @@ function AudioPlayer({
           onClick={() => setShowRemaining((prev) => !prev)}
           aria-label={showRemaining ? "Switch to total duration" : "Switch to remaining time"}
         >
-          {showRemaining ? `−${formatTime(Math.max(0, duration - currentTime))}` : formatTime(duration)}
+          {showRemaining ? `−${formatTime(Math.max(0, duration - displayTime))}` : formatTime(duration)}
         </button>
       </div>
 

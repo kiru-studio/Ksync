@@ -241,7 +241,7 @@ export default function DynamicIslandPeek() {
         <div className="peek-capsule-island">
           {isArtworkBackdrop && hasValidArt && !isOled && (
             <div className="peek-backdrop-blur" aria-hidden="true">
-              <img src={track.albumArt} alt="" className="peek-bg-art" />
+              <img src={track.albumArt} alt="" className="peek-bg-art" referrerPolicy="no-referrer" />
               <div className="peek-backdrop-scrim" />
             </div>
           )}
@@ -252,6 +252,7 @@ export default function DynamicIslandPeek() {
               src={albumArt}
               alt=""
               className="peek-art-thumb"
+              referrerPolicy="no-referrer"
               onError={() => {
                 if (track?.albumArt && imgFailedSrc !== track.albumArt) {
                   setImgFailedSrc(track.albumArt);

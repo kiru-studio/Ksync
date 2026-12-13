@@ -218,6 +218,40 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onInstalled.addListener(() => connectWebSocket());
-chrome.runtime.onStartup.addListener(() => connectWebSocket());
+async function injectExistingMusicTabs() {
+  if (!chrome.scripting || !chrome.tabs) return;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: [
+        'https://music.youtube.com/*',
+        'https://www.youtube.com/*',
+        'https://open.spotify.com/*',
+      ],
+    });
+    for (const tab of tabs) {
+      if (!tab || !tab.id) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['page_bridge.js'],
+          world: 'MAIN',
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['content.js'],
+          world: 'ISOLATED',
+        });
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  connectWebSocket();
+  injectExistingMusicTabs();
+});
+chrome.runtime.onStartup.addListener(() => {
+  connectWebSocket();
+  injectExistingMusicTabs();
+});
 connectWebSocket();

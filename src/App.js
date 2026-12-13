@@ -298,11 +298,13 @@ function App() {
   const lastPeekTrackRef = useRef({ key: null, art: null });
   const currentTrackRef = useRef(currentTrack);
   const queueRef = useRef(queue);
+  const lyricsRef = useRef(lyrics);
   const lyricsOffsetMsRef = useRef(lyricsOffsetMs);
   const updatePlayerStateRef = useRef(null);
   const updateQueueRef = useRef(null);
   const updateDevicesRef = useRef(null);
   const baseProgressSecRef = useRef(0);
+  const lastUserSeekTimeRef = useRef(0);
 
   useEffect(() => {
     currentTrackRef.current = currentTrack;
@@ -311,6 +313,10 @@ function App() {
   useEffect(() => {
     queueRef.current = queue;
   }, [queue]);
+
+  useEffect(() => {
+    lyricsRef.current = lyrics;
+  }, [lyrics]);
 
   useEffect(() => {
     lyricsOffsetMsRef.current = lyricsOffsetMs;
@@ -703,9 +709,14 @@ function App() {
         }
       }
       if (durationSec > 0) progressSec = Math.max(0, Math.min(progressSec, durationSec));
-      baseProgressSecRef.current = progressSec;
-      baseTimestampMsRef.current = Date.now();
-      setProgress(progressSec);
+      const incomingTrackId = trackData?.id || trackData?.trackId || trackData?.track?.id || (trackData?.title ? `${trackData.title}-${trackData.artist}` : null);
+      const sameTrack = Boolean(incomingTrackId && incomingTrackId === lastTrackIdRef.current);
+      const withinSeekGrace = sameTrack && (Date.now() - lastUserSeekTimeRef.current < 1800);
+      if (!withinSeekGrace) {
+        baseProgressSecRef.current = progressSec;
+        baseTimestampMsRef.current = Date.now();
+        setProgress(progressSec);
+      }
       setDuration(durationSec);
       if (typeof trackData.volume === 'number') updateSpotifyVolumeState(trackData.volume);
       if (typeof trackData.shuffleState === 'boolean') setShuffleState(trackData.shuffleState);
@@ -781,8 +792,8 @@ function App() {
     } else if (
       peekKey &&
       peekKey === lastPeekTrackRef.current.key &&
-      !lastPeekTrackRef.current.art &&
-      trackData?.albumArt
+      trackData?.albumArt &&
+      trackData.albumArt !== lastPeekTrackRef.current.art
     ) {
       // Late artwork arrival for the same track: patch open peek cleanly without flickering
       lastPeekTrackRef.current = { key: peekKey, art: trackData.albumArt };
@@ -955,6 +966,8 @@ function App() {
 
   const handleProgressChange = async (newProgress) => {
     try {
+      if (currentTrackRef.current?.canSeek === false) return;
+      lastUserSeekTimeRef.current = Date.now();
       const clamped = Math.max(0, duration > 0 ? Math.min(newProgress, duration) : newProgress);
       baseProgressSecRef.current = clamped;
       baseTimestampMsRef.current = Date.now();

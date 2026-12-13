@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Ksync Live Playback Bridge",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "Silent in-tab playback and live Up Next queue sync for Ksync Desktop Dock (YouTube Music, YouTube, Spotify Web).",
   "permissions": [
     "tabs",
-    "alarms"
+    "alarms",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

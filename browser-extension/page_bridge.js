@@ -209,7 +209,45 @@
     }
 
     if (match) {
+      const matchVideoId = match.videoId || extractVideoIdFromUrl(match.sourceUrl);
+      const rawData = match.el?.data || match.el?.__data?.data || match.el?.__dataHost?.data || null;
+      const navEndpoint = rawData?.navigationEndpoint || (matchVideoId ? { watchEndpoint: { videoId: matchVideoId } } : null);
+
       clickYtmQueueRow(match.el);
+      if (!matchVideoId) {
+        return { ok: true, method: 'ytmusic-queue-click' };
+      }
+
+      await new Promise((r) => setTimeout(r, 550));
+      const mpAfterClick = document.getElementById('movie_player');
+      const curAfterClick = mpAfterClick?.getVideoData?.()?.video_id || extractVideoIdFromUrl(window.location.href);
+      if (curAfterClick === matchVideoId) {
+        try { mpAfterClick?.playVideo?.(); } catch (_) {}
+        return { ok: true, method: 'ytmusic-queue-click' };
+      }
+
+      const appEl = document.querySelector('ytmusic-app');
+      if (appEl && navEndpoint) {
+        try {
+          appEl.dispatchEvent(new CustomEvent('yt-navigate', {
+            bubbles: true,
+            composed: true,
+            detail: { endpoint: navEndpoint },
+          }));
+        } catch (_) {}
+        await new Promise((r) => setTimeout(r, 700));
+        const curAfterNav = mpAfterClick?.getVideoData?.()?.video_id || extractVideoIdFromUrl(window.location.href);
+        if (curAfterNav === matchVideoId) {
+          try { mpAfterClick?.playVideo?.(); } catch (_) {}
+          return { ok: true, method: 'ytmusic-queue-navigate' };
+        }
+      }
+
+      if (mpAfterClick && typeof mpAfterClick.loadVideoById === 'function') {
+        mpAfterClick.loadVideoById(matchVideoId);
+        try { mpAfterClick.playVideo?.(); } catch (_) {}
+        return { ok: true, method: 'ytmusic-queue-player' };
+      }
       return { ok: true, method: 'ytmusic-queue-click' };
     }
 
@@ -223,15 +261,11 @@
     if (appEl) {
       const endpoint = { watchEndpoint: { videoId } };
       try {
-        if (typeof appEl.navigate === 'function') {
-          appEl.navigate(endpoint);
-        } else {
-          appEl.dispatchEvent(new CustomEvent('yt-navigate', {
-            bubbles: true,
-            composed: true,
-            detail: { endpoint },
-          }));
-        }
+        appEl.dispatchEvent(new CustomEvent('yt-navigate', {
+          bubbles: true,
+          composed: true,
+          detail: { endpoint },
+        }));
       } catch (_) {}
     }
 

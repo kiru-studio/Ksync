@@ -33,6 +33,7 @@ import {
   resolveTrackPlatform,
   shouldOfferBridgePrompt,
   isTrackDirectlyPlayable,
+  startThrottledSeekDrag,
 } from '../utils/platforms';
 
 const WAVE_BARS = [
@@ -760,54 +761,36 @@ export default function SidebarDock({
     });
   }, [displayLines, activeIndex]);
 
-  // Seekbar calculations
-  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (progress / duration) * 100)) : 0;
-  const remaining = duration > progress ? duration - progress : 0;
-
   const seekTrackRef = useRef(null);
   const [isSeekDragging, setIsSeekDragging] = useState(false);
+  const [dragSeekTime, setDragSeekTime] = useState(null);
+
+  // Seekbar calculations
+  const displayProgress = dragSeekTime !== null ? dragSeekTime : progress;
+  const progressPercent = duration > 0 ? Math.min(100, Math.max(0, (displayProgress / duration) * 100)) : 0;
+  const remaining = duration > displayProgress ? duration - displayProgress : 0;
 
   const handleSeekPointerDown = (e) => {
-    if (currentTrack?.canSeek === false || !duration || !onProgressChange) return;
+    if (currentTrack?.canSeek === false || !duration || !onProgressChange || !seekTrackRef.current) return;
     e.stopPropagation();
     e.preventDefault();
     setIsSeekDragging(true);
-
-    const calcSeek = (clientX) => {
-      if (!seekTrackRef.current) return progress;
-      const rect = seekTrackRef.current.getBoundingClientRect();
-      if (!rect || rect.width <= 0) return progress;
-      const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-      const pct = (clickX / rect.width) * 100;
-      setHoverPercent(pct);
-      setHoverTime((clickX / rect.width) * duration);
-      return (clickX / rect.width) * duration;
-    };
-
-    onProgressChange(calcSeek(e.clientX));
-
-    const onPointerMove = (me) => {
-      onProgressChange(calcSeek(me.clientX));
-    };
-    const onPointerUp = () => {
-      setIsSeekDragging(false);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
-    };
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerUp);
-  };
-
-  const handleProgressClick = (e) => {
-    if (!duration || duration <= 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (!rect || rect.width <= 0) return;
-    const clickX = e.clientX - rect.left;
-    const pct = Math.max(0, Math.min(1, clickX / rect.width));
-    const newSec = pct * duration;
-    if (onProgressChange) onProgressChange(newSec);
+    startThrottledSeekDrag({
+      event: e,
+      trackEl: seekTrackRef.current,
+      duration,
+      fallbackTime: progress,
+      onPreview: (sec, pct) => {
+        setDragSeekTime(sec);
+        setHoverPercent(pct);
+        setHoverTime(sec);
+      },
+      onCommit: (sec) => onProgressChange(sec),
+      onEnd: () => {
+        setIsSeekDragging(false);
+        setDragSeekTime(null);
+      },
+    });
   };
 
   const handleSeekMouseMove = (e) => {
@@ -913,6 +896,7 @@ export default function SidebarDock({
               src={currentTrack?.albumArt || DEFAULT_ALBUM_ART}
               alt=""
               className="sidebar-art-image"
+              referrerPolicy="no-referrer"
               onError={(e) => {
                 e.currentTarget.src = DEFAULT_ALBUM_ART;
               }}
@@ -1269,12 +1253,11 @@ export default function SidebarDock({
         {/* 6. SEEKBAR ROW: Dynamic Audio Wave Progress Bar */}
         <div className="sidebar-seekbar-row flex items-center gap-2.5 w-full select-none">
           <span className="sidebar-time-val shrink-0 font-mono text-[11px] tabular-nums text-white/50 w-8 text-left select-none">
-            {formatTime(progress)}
+            {formatTime(displayProgress)}
           </span>
           <div
             ref={seekTrackRef}
             className={`wave-seekbar-track relative flex-1 h-[14px] bg-transparent cursor-pointer select-none flex items-center group/seek ${(isHoveringSeek || isSeekDragging) ? 'hovered' : ''}`}
-            onClick={handleProgressClick}
             onPointerDown={handleSeekPointerDown}
             onMouseEnter={() => setIsHoveringSeek(true)}
             onMouseLeave={() => setIsHoveringSeek(false)}
@@ -1311,7 +1294,7 @@ export default function SidebarDock({
             <div className={`flat-progress-container ${!isPlaying ? 'active' : ''}`}>
               <div
                 className="flat-progress-fill"
-                style={{ width: `${progressPercent}%` }}
+                style={{ width: `${progressPercent}%`, transition: isSeekDragging ? 'none' : undefined }}
               />
             </div>
 
@@ -1345,6 +1328,7 @@ export default function SidebarDock({
                 src={nextTrack.albumArt}
                 alt=""
                 className="sidebar-next-thumb"
+                referrerPolicy="no-referrer"
                 onError={(e) => {
                   e.currentTarget.style.display = 'none';
                 }}
@@ -1466,6 +1450,7 @@ export default function SidebarDock({
                         src={item.albumArt || DEFAULT_ALBUM_ART}
                         alt=""
                         className="sidebar-queue-item-art"
+                        referrerPolicy="no-referrer"
                         onError={(e) => {
                           e.currentTarget.src = DEFAULT_ALBUM_ART;
                         }}
@@ -1523,6 +1508,7 @@ export default function SidebarDock({
                       src={fav.albumArt || DEFAULT_ALBUM_ART}
                       alt=""
                       className="sidebar-queue-item-art"
+                      referrerPolicy="no-referrer"
                       onError={(e) => {
                         e.currentTarget.src = DEFAULT_ALBUM_ART;
                       }}

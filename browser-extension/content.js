@@ -6,6 +6,11 @@
 (() => {
   const SOURCE_MAIN = 'ksync-page-bridge';
   const SOURCE_ISO = 'ksync-content-bridge';
+  if (window.__ksyncContentBridgeLoaded) {
+    window.postMessage({ source: SOURCE_ISO, type: 'requestState' }, window.location.origin);
+    return;
+  }
+  window.__ksyncContentBridgeLoaded = true;
   const PLAY_TIMEOUT_MS = 3800;
   const pendingPlayRequests = new Map();
 

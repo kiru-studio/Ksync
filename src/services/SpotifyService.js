@@ -267,6 +267,27 @@ const MediaService = {
       return { ok: false };
     }
   },
+
+  async copyText(text) {
+    const value = String(text ?? '');
+    if (api && api.copyText) {
+      try {
+        const res = await api.copyText(value);
+        if (res?.ok !== false) return { ok: true };
+      } catch (err) {
+        console.warn('[MediaService] copyText IPC error:', err);
+      }
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        return { ok: true };
+      }
+    } catch (err) {
+      console.warn('[MediaService] clipboard fallback error:', err);
+    }
+    return { ok: false };
+  },
 };
 
 export { MediaService };

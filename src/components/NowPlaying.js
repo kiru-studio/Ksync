@@ -22,7 +22,7 @@ import MarqueeText from './MarqueeText';
 import MediaService from '../services/SpotifyService';
 import CircularAudioVisualizer from './CircularAudioVisualizer';
 import { useSettings } from '../context/SettingsContext';
-import { getPlatformMeta, DEFAULT_ALBUM_ART } from '../utils/platforms';
+import { getPlatformMeta, DEFAULT_ALBUM_ART, startThrottledSeekDrag } from '../utils/platforms';
 
 const FALLBACK_ARTWORK = DEFAULT_ALBUM_ART;
 
@@ -455,42 +455,34 @@ const NowPlaying = ({
 
   const seekTrackRef = useRef(null);
   const [isSeekDragging, setIsSeekDragging] = useState(false);
+  const [dragSeekTime, setDragSeekTime] = useState(null);
 
   const handleSeekPointerDown = (e) => {
-    if (track?.canSeek === false || !duration || !onProgressChange) return;
+    if (track?.canSeek === false || !duration || !onProgressChange || !seekTrackRef.current) return;
     e.stopPropagation();
     e.preventDefault();
     setIsSeekDragging(true);
-
-    const calcSeek = (clientX) => {
-      if (!seekTrackRef.current) return progress;
-      const rect = seekTrackRef.current.getBoundingClientRect();
-      if (!rect || rect.width <= 0) return progress;
-      const clickX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-      const pct = (clickX / rect.width) * 100;
-      setHoverPercent(pct);
-      setHoverTime((clickX / rect.width) * duration);
-      return (clickX / rect.width) * duration;
-    };
-
-    onProgressChange(calcSeek(e.clientX));
-
-    const onPointerMove = (me) => {
-      onProgressChange(calcSeek(me.clientX));
-    };
-    const onPointerUp = () => {
-      setIsSeekDragging(false);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
-    };
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerUp);
+    startThrottledSeekDrag({
+      event: e,
+      trackEl: seekTrackRef.current,
+      duration,
+      fallbackTime: progress,
+      onPreview: (sec, pct) => {
+        setDragSeekTime(sec);
+        setHoverPercent(pct);
+        setHoverTime(sec);
+      },
+      onCommit: (sec) => onProgressChange(sec),
+      onEnd: () => {
+        setIsSeekDragging(false);
+        setDragSeekTime(null);
+      },
+    });
   };
 
-  const progressPercent = duration > 0 ? Math.max(0, Math.min(100, (progress / duration) * 100)) : 0;
-  const remaining = Math.max(0, (duration || 0) - (progress || 0));
+  const displayProgress = dragSeekTime !== null ? dragSeekTime : progress;
+  const progressPercent = duration > 0 ? Math.max(0, Math.min(100, (displayProgress / duration) * 100)) : 0;
+  const remaining = Math.max(0, (duration || 0) - (displayProgress || 0));
 
   const cycleRepeat = () => {
     if (!onRepeat) return;
@@ -562,12 +554,14 @@ const NowPlaying = ({
               src={prevArt}
               alt="Previous Album Art"
               className="art-img art-img-prev"
+              referrerPolicy="no-referrer"
             />
           )}
           <img
             src={currentArt}
             alt="Album Art"
             className={`art-img art-img-current ${isCrossfading ? 'art-crossfade-in' : ''}`}
+            referrerPolicy="no-referrer"
             onError={(e) => {
               e.target.src = FALLBACK_ARTWORK;
             }}
@@ -762,7 +756,7 @@ const NowPlaying = ({
         {/* Dynamic Audio Wave Progress Bar */}
         <div className="seekbar-row flex items-center gap-2.5 w-full select-none">
           <span className="time-lbl shrink-0 font-mono text-[11px] tabular-nums text-white/50 w-8 text-left select-none">
-            {formatTime(progress)}
+            {formatTime(displayProgress)}
           </span>
           <div
             ref={seekTrackRef}
@@ -805,8 +799,8 @@ const NowPlaying = ({
             {/* Flat Solid Progress Bar on Pause */}
             <div className={`flat-progress-container ${!isPlaying ? 'active' : ''}`}>
               <div
-                className={`flat-progress-fill ${skipTransition ? 'no-transition' : ''}`}
-                style={{ width: `${progressPercent}%` }}
+                className={`flat-progress-fill ${(skipTransition || isSeekDragging) ? 'no-transition' : ''}`}
+                style={{ width: `${progressPercent}%`, transition: isSeekDragging ? 'none' : undefined }}
               />
             </div>
 

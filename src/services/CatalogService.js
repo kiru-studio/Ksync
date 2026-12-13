@@ -49,7 +49,7 @@ async function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
       signal,
       headers: {
         Accept: 'application/json',
-        'User-Agent': 'ksync/2.6.1 (https://github.com/kiru-studio/Ksync)',
+        'User-Agent': 'ksync/2.6.2 (https://github.com/kiru-studio/Ksync)',
       },
     });
     if (!res.ok) return null;
@@ -170,7 +170,7 @@ function pickBestDeezerHit(list, title, artist, album) {
       best = hit;
     }
   }
-  return bestScore >= 30 ? best : (best || list[0]);
+  return bestScore >= 15 ? best : null;
 }
 
 function pickBestItunesHit(list, title, artist, album) {
@@ -192,7 +192,7 @@ function pickBestItunesHit(list, title, artist, album) {
       best = hit;
     }
   }
-  return bestScore >= 30 ? best : (best || list[0]);
+  return bestScore >= 15 ? best : null;
 }
 
 function deduplicateItems(items, excludeTitle) {
@@ -506,6 +506,20 @@ async function resolveTrackMetadata(title, artist = '', album = '') {
     }
   } catch (_) {}
 
+  // YouTube Music InnerTube fallback for remixes/mashups/YT-only releases
+  try {
+    const ytHit = await searchYouTubeMusicVideo(title, artist, album);
+    if (ytHit && ytHit.videoId) {
+      const result = {
+        albumArt: ytHit.albumArt || `https://i.ytimg.com/vi/${ytHit.videoId}/hqdefault.jpg`,
+        album: ytHit.album || album || null,
+        releaseUrl: `https://music.youtube.com/watch?v=${ytHit.videoId}`,
+      };
+      setCached(metadataCache, cacheKey, result, CACHE_TTL_MS);
+      return result;
+    }
+  } catch (_) {}
+
   const fallback = { albumArt: null, album: album || null, releaseUrl: null };
   setCached(metadataCache, cacheKey, fallback, NEGATIVE_CACHE_TTL_MS);
   return fallback;
@@ -554,7 +568,11 @@ function extractInnertubeHits(root) {
         }
         if (!artist && textSegments.length > 0) artist = textSegments[0];
         if (!album && textSegments.length > 1) album = textSegments[1];
-        hits.push({ videoId, title, artist, album });
+        const thumbs = r.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+        const albumArt = Array.isArray(thumbs) && thumbs.length > 0
+          ? (thumbs[thumbs.length - 1]?.url || null)
+          : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+        hits.push({ videoId, title, artist, album, albumArt });
       }
       return;
     }

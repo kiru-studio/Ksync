@@ -9,7 +9,7 @@ const path = require('path');
 const SETTINGS_FILE = 'ksync-settings.json';
 
 const DEFAULT_SETTINGS = {
-  version: '2.6.1',
+  version: '2.6.2',
   audio: {
     lastSystemVolume: null,
     lastSystemMuted: false,
